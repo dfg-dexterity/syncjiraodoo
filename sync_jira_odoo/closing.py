@@ -11,7 +11,8 @@ compara projeto a projeto e pessoa a pessoa, apontando cada discrepância:
               dentro do período (apagado ou com a data alterada no Jira)
   manual      timesheet lançado à mão no Odoo, sem origem no Clockwork
   sem_destino worklog cujo projeto Odoo não pôde ser determinado (ex.:
-              Departamento Dexterity vazio) — nunca entra no Odoo até corrigir
+              Departamento Dexterity vazio, issue com dois componentes) —
+              nunca entra no Odoo até corrigir
 
 Somente leitura: nada é alterado em nenhum dos dois sistemas.
 """
@@ -27,7 +28,6 @@ from .sync import (
     WORKLOG_MARKER_RE,
     SyncEngine,
     SyncResult,
-    _field_text,
     _m2o_id,
     parse_started,
 )
@@ -77,32 +77,9 @@ class PeriodClosing:
 
     def expected_project(self, issue: dict) -> dict:
         """Onde o worklog desta issue deve estar no Odoo, segundo o de-para:
-        {"name": nome exato} ou {"marker": "[KEY]"} ou {"error": motivo}."""
-        project = issue["fields"]["project"]
-        key = str(project.get("key", "")).upper()
-        expected = {"name": None, "marker": None, "error": None}
-        if key in self.engine._routing_projects:
-            if self.engine._dept_field_id is None:
-                expected["error"] = f"campo '{self.cfg.department_field}' não encontrado no Jira"
-                return expected
-            dept = _field_text(issue["fields"].get(self.engine._dept_field_id))
-            if not dept:
-                expected["error"] = f"campo '{self.cfg.department_field}' vazio na issue"
-                return expected
-            name = self.cfg.department_map.get(dept.lower())
-            if not name and self.cfg.department_concat:
-                name = f"{str(project.get('name', '')).strip()} | {dept}"
-            if not name:
-                expected["error"] = f"departamento '{dept}' sem projeto Odoo no de-para"
-                return expected
-            expected["name"] = name
-            return expected
-        mapped = self.cfg.project_map.get(key)
-        if mapped:
-            expected["name"] = mapped
-        else:
-            expected["marker"] = f"[{key}]"
-        return expected
+        {"name": nome exato} ou {"marker": "[KEY]"} ou {"error": motivo}.
+        A regra é a mesma da sincronização (SyncEngine.expected_destination)."""
+        return self.engine.expected_destination(issue)
 
     @staticmethod
     def project_matches(expected: dict, odoo_name: str) -> bool:
@@ -119,7 +96,7 @@ class PeriodClosing:
         jql = f'worklogDate >= "{start.isoformat()}" AND worklogDate <= "{end.isoformat()}"'
         if keys:
             jql = f"project in ({', '.join(keys)}) AND " + jql
-        issues = self.jira.search_issues(jql, self.engine._issue_fields)
+        issues = self.jira.search_issues(jql, self.engine.issue_fields)
         log.info("fechamento: %d issue(s) com apontamentos no período", len(issues))
         items: dict[str, dict] = {}
         for issue in issues:
@@ -206,7 +183,7 @@ class PeriodClosing:
         label = period_label(kind, start, end)
         log.info("fechamento do %s: comparando Clockwork × Odoo", label)
         result = SyncResult()
-        self.engine._prepare_department_field(result)
+        self.engine.prepare_routing(result)
 
         jira_items = self._collect_jira(start, end)
         odoo_by_worklog, manual = self._collect_odoo(start, end)

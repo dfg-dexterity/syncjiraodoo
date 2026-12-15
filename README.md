@@ -178,18 +178,55 @@ A forma recomendada de configurar os mapeamentos é o arquivo **`mapping.json`**
   quando o perfil Atlassian oculta o e-mail).
 - **`restrict_to_mapped_projects`** — com `true`, só os projetos mapeados são
   sincronizados (a menos que `JIRA_PROJECT_KEYS`/`--projects` digam outra coisa).
-  Projetos com roteamento por departamento contam como mapeados.
+  Projetos com roteamento por departamento ou por componente contam como mapeados.
+- **Três modos por projeto Jira** — cada projeto do Jira chega ao Odoo de
+  um destes jeitos (a categoria do projeto, prefixo do nome no Jira, só
+  *sugere* o modo — regra da empresa TI-04-016):
+
+  | Modo | Categorias | Projeto Odoo |
+  |---|---|---|
+  | Projeto | DAMS, PAMS, DEF, DEA, PEF, PEA, ARQ | a linha de `projects` da key |
+  | Componente | IMI, IPA | `"<nome do projeto Jira> \| <componente da issue>"` |
+  | Departamento | ITPR | `"<nome do projeto Jira> \| <Departamento Dexterity>"` |
+
 - **`department_routing`** — roteamento por departamento: nos projetos Jira
-  listados (ex.: Tarefas Avulsas/Administrativas), o projeto Odoo é decidido
-  pelo valor de um campo da issue (ex.: "Departamento Dexterity"), não pela
-  key. `{"field": "Departamento Dexterity", "projects": ["TAD", "RDF"],
-  "concat": true, "map": []}`. Com `concat`, o projeto Odoo é montado
-  automaticamente como `"<nome do projeto Jira> | <departamento>"`
+  listados (ex.: Tarefas Avulsas), o projeto Odoo é decidido pelo valor de um
+  campo da issue (ex.: "Departamento Dexterity"), não pela key.
+  `{"field": "Departamento Dexterity", "projects": ["TAD", "RDF"],
+  "concat": true, "empty": "erro", "map": []}`. Com `concat`, o projeto Odoo
+  é montado automaticamente como `"<nome do projeto Jira> | <departamento>"`
   (ex.: `ITPR | Tarefas Avulsas | FI - Financeiro`); linhas em `map`
   funcionam como exceções e têm precedência.
-  Issues com o campo vazio ou valor sem de-para geram aviso e são puladas
-  (nada se perde: corrija e rode de novo com `--since` retroativo). O projeto
-  Odoo de destino precisa existir — nunca é criado automaticamente.
+- **`component_routing`** — roteamento por componente (IMI/IPA), com a
+  mesma regra: `{"projects": ["JI", "DD"], "concat": true,
+  "empty": "projeto", "map": [{"componente": "Dexterity Hub",
+  "odoo": "Jira Insights", "projeto": "JI"}]}`. Issue com **mais de um
+  componente** é erro (aparece em vermelho, uma vez por issue) e os
+  apontamentos dela ficam de fora até sobrar um só componente.
+- **`empty`** — o que fazer com a issue sem valor: `"erro"` (padrão do
+  departamento: erro em vermelho, apontamentos pulados) ou `"projeto"`
+  (padrão do componente: usa o projeto Odoo da linha de `projects` daquela
+  key; sem essa linha, aviso e pula).
+- **Exceções** (`map`) podem ser **por projeto** (com `"projeto": "JI"`) ou
+  globais (sem `projeto`, formato antigo). Precedência: exceção do projeto →
+  exceção global → montagem automática (`concat`). A tela grava sempre com
+  `projeto`; arquivos antigos continuam válidos. Uma key não pode estar nos
+  dois roteamentos.
+- Nos modos roteados o projeto Odoo de destino precisa existir — nunca é
+  criado automaticamente pela sincronização. Valor sem destino gera aviso e
+  é pulado (nada se perde: corrija e rode de novo com `--since` retroativo).
+  O Fechamento usa a mesma regra para dizer em qual projeto cada worklog
+  deveria estar.
+- **Tela 🗺️ De-para** — uma linha por projeto do Jira, agrupada por
+  categoria: marque se sincroniza, escolha o modo e o destino. A tela busca
+  ao vivo (`GET /api/catalog`, cache de 5 min; botão ↻ força) os projetos,
+  componentes e departamentos do Jira e os projetos e funcionários do Odoo,
+  e mostra ✓/✕ para cada destino antes de salvar. "✨ Aplicar regra da
+  empresa" coloca o modo sugerido nas linhas fora da regra ou nunca
+  configuradas. A faixa "⚠ projetos de destino não existem no Odoo" lista o
+  que falta e, para administradores, **➕ Criar no Odoo** cria os marcados
+  (`POST /api/odoo-projects`, com planilha de horas habilitada; os que já
+  existem, mesmo arquivados, são mantidos).
 - O arquivo tem precedência sobre `JIRA_ODOO_PROJECT_MAP` /
   `JIRA_ODOO_EMPLOYEE_MAP`, que continuam funcionando.
 
