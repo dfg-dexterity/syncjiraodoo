@@ -178,3 +178,58 @@ class ClosingStorageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComponentClosingTest(unittest.TestCase):
+    """Fechamento com roteamento por componente (mesma regra do sync)."""
+
+    def build(self, components_by_issue, lines, **cfg):
+        issues = {}
+        worklogs = []
+        for n, (issue_id, comps) in enumerate(components_by_issue.items(), start=1):
+            issues[issue_id] = make_issue(
+                key=f"JI-{n}", project_key="JI", project_name="IMI | Desenvolvimentos Claude",
+                extra_fields={"components": [{"name": c} for c in comps]},
+            )
+            worklogs.append(make_worklog(wid=str(n), issue_id=issue_id, seconds=3600,
+                                         started="2026-06-08T09:00:00.000-0300"))
+        odoo = FakeOdoo({
+            "project.project": [
+                {"id": 70, "name": "IMI | Desenvolvimentos Claude | Dexterity Hub"},
+                {"id": 73, "name": "Desenvolvimentos Claude"},
+            ],
+            "hr.employee": [{"id": 7, "name": "Diego Gozer"}],
+            "account.analytic.line": lines,
+        })
+        values = dict(component_projects=["JI"], component_concat=True,
+                      project_map={"JI": "Desenvolvimentos Claude"})
+        values.update(cfg)
+        return PeriodClosing(SyncEngine(FakeJira(worklogs, issues), odoo, make_config(**values)))
+
+    def test_component_ok_and_wrong_project(self):
+        closing = self.build(
+            {"901": ["Dexterity Hub"], "902": ["Dexterity Hub"]},
+            [line(100, "1", 1.0, project=70), line(101, "2", 1.0, project=73)],
+        )
+        record = closing.run("dia", date(2026, 6, 8))
+        self.assertEqual(record["counts"], {"ok": 1, "divergente": 1})
+        item = record["items"][0]
+        self.assertEqual((item["issue"], item["detalhe"]), ("JI-2", "projeto"))
+        self.assertEqual(item["projeto_esperado"], "IMI | Desenvolvimentos Claude | Dexterity Hub")
+
+    def test_two_components_is_sem_destino(self):
+        closing = self.build({"901": ["Dexterity Hub", "Dexterity Controlling"]}, [])
+        record = closing.run("dia", date(2026, 6, 8))
+        self.assertEqual(record["counts"], {"sem_destino": 1})
+        self.assertIn("mais de um componente", record["items"][0]["detalhe"])
+
+    def test_without_component_expects_default_project(self):
+        closing = self.build({"901": []}, [line(100, "1", 1.0, project=73)])
+        record = closing.run("dia", date(2026, 6, 8))
+        self.assertEqual(record["counts"], {"ok": 1})
+
+    def test_without_component_and_error_policy_is_sem_destino(self):
+        closing = self.build({"901": []}, [], component_empty="erro")
+        record = closing.run("dia", date(2026, 6, 8))
+        self.assertEqual(record["counts"], {"sem_destino": 1})
+        self.assertIn("sem componente", record["items"][0]["detalhe"])

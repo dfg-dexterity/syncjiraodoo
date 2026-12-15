@@ -105,3 +105,87 @@ class StorageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComponentRoutingMappingTest(unittest.TestCase):
+    ROUTING = {
+        "projects": ["ji", "DD"],
+        "concat": True,
+        "empty": "projeto",
+        "map": [
+            {"componente": "Dexterity Hub", "odoo": "Jira Insights", "projeto": "JI"},
+            {"componente": "Outros", "odoo": "Diversos"},
+        ],
+    }
+
+    def test_roundtrip_and_accessors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mapping.json"
+            original = Mapping(component_routing=dict(self.ROUTING))
+            original.save(path)
+            loaded = Mapping.load(path)
+            self.assertEqual(loaded, original)
+        self.assertEqual(loaded.component_projects(), ["JI", "DD"])
+        self.assertTrue(loaded.component_concat())
+        self.assertEqual(loaded.component_empty(), "projeto")
+        self.assertEqual(loaded.component_map(), {"outros": "Diversos"})
+        self.assertEqual(loaded.component_map_by_project(), {"JI": {"dexterity hub": "Jira Insights"}})
+        self.assertEqual(loaded.validate(), [])
+
+    def test_old_file_without_component_routing_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mapping.json"
+            path.write_text(
+                '{"projects": [{"odoo": "X", "jira": ["TAD"]}], "users": [],'
+                ' "department_routing": {"field": "Departamento Dexterity",'
+                ' "projects": ["TAD"], "concat": true, "map": []}}',
+                encoding="utf-8",
+            )
+            mapping = Mapping.load(path)
+        self.assertEqual(mapping.component_routing, {})
+        self.assertEqual(mapping.component_projects(), [])
+        self.assertEqual(mapping.component_empty(), "projeto")
+        self.assertEqual(mapping.department_empty(), "erro")
+        self.assertEqual(mapping.validate(), [])
+
+    def test_department_global_and_per_project_maps(self):
+        mapping = Mapping(department_routing={
+            "field": "Departamento Dexterity", "projects": ["TAD"],
+            "map": [
+                {"departamento": "FI - Financeiro", "odoo": "Global"},
+                {"departamento": "FI - Financeiro", "odoo": "Só TAD", "projeto": "tad"},
+            ],
+        })
+        self.assertEqual(mapping.department_map(), {"fi - financeiro": "Global"})
+        self.assertEqual(mapping.department_map_by_project(), {"TAD": {"fi - financeiro": "Só TAD"}})
+        self.assertEqual(mapping.validate(), [])
+
+    def test_validate_new_rules(self):
+        mapping = Mapping(
+            department_routing={"field": "Departamento Dexterity", "projects": ["TAD", "JI"],
+                                "empty": "talvez"},
+            component_routing={
+                "projects": ["JI"], "empty": "nada",
+                "map": [
+                    {"componente": "Hub", "odoo": "A", "projeto": "JI"},
+                    {"componente": "hub", "odoo": "B", "projeto": "JI"},
+                    {"componente": "Hub", "odoo": "C"},  # global: não conflita
+                    {"componente": "", "odoo": "D"},
+                ],
+            },
+        )
+        errors = mapping.validate()
+        self.assertEqual(len(errors), 5, errors)
+        text = " | ".join(errors)
+        self.assertIn("roteamento por departamento: \"empty\"", text)
+        self.assertIn("roteamento por componente: \"empty\"", text)
+        self.assertIn("'hub' (projeto JI) aparece em mais de uma linha", text)
+        self.assertIn("roteamento por componente, linha 4", text)
+        self.assertIn("projeto Jira JI está no roteamento por departamento e no", text)
+
+    def test_component_routing_off_is_valid(self):
+        self.assertEqual(Mapping(component_routing={"projects": [], "concat": True,
+                                                    "map": []}).validate(), [])
+        errors = Mapping(component_routing={
+            "map": [{"componente": "Hub", "odoo": "A"}]}).validate()
+        self.assertEqual(errors, ["roteamento por componente: informe as keys dos projetos Jira"])

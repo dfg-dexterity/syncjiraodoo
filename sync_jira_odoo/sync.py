@@ -21,6 +21,7 @@ from datetime import datetime
 from .config import Config
 from .jira_client import JiraClient, adf_to_text
 from .odoo_client import OdooClient, OdooError
+from .routing import Destination, RoutingRule, resolve_destination
 
 log = logging.getLogger("sync_jira_odoo")
 
@@ -56,6 +57,14 @@ def _m2o_id(value) -> int | None:
     if isinstance(value, (list, tuple)):
         return value[0]
     return value or None
+
+
+def _component_names(value) -> list[str]:
+    """Nomes dos componentes de uma issue (campo "components": lista de
+    objetos {"name": ...})."""
+    if not isinstance(value, list):
+        return []
+    return [_field_text(item) for item in value if _field_text(item)]
 
 
 def _field_text(value) -> str:
@@ -100,10 +109,19 @@ class SyncEngine:
         self._project_cache: dict[str, int | None] = {}
         self._task_cache: dict[str, int] = {}
         self._employee_cache: dict[str, int | None] = {}
-        self._routing_projects = {k.upper() for k in config.department_projects}
+        # projetos roteados: KEY → regra (departamento ou componente); o
+        # de-para não deixa uma key em dois roteamentos, a primeira vence
+        self._rules: dict[str, RoutingRule] = {}
+        for rule in config.routing_rules():
+            for key in rule.projects:
+                self._rules.setdefault(key, rule)
+        self._routing_projects = {
+            key for key, rule in self._rules.items() if rule.mode == "departamento"
+        }
         self._dept_field_id: str | None = None
-        self._issue_fields: tuple[str, ...] = ("summary", "project")
+        self._issue_fields: tuple[str, ...] = ("summary", "project", "components")
         self._warned_departments: set[str] = set()
+        self._warned_values: set[str] = set()
         self._error_issues: set[str] = set()
 
     # ------------------------------------------------------------------ run
@@ -152,12 +170,23 @@ class SyncEngine:
             return
         self._dept_field_id = self.jira.find_field_id(self.cfg.department_field)
         if self._dept_field_id:
-            self._issue_fields = ("summary", "project", self._dept_field_id)
+            self._issue_fields = ("summary", "project", "components", self._dept_field_id)
         else:
             result.warn(
                 f"campo '{self.cfg.department_field}' não encontrado no Jira; "
                 f"worklogs de {', '.join(sorted(self._routing_projects))} serão pulados"
             )
+
+    def prepare_routing(self, result: SyncResult) -> None:
+        """Localiza no Jira o campo do roteamento por departamento (se houver);
+        precisa rodar antes de expected_destination/_sync_worklog."""
+        self._prepare_department_field(result)
+
+    @property
+    def issue_fields(self) -> tuple[str, ...]:
+        """Campos da issue que o motor precisa (summary, project, components e,
+        com roteamento por departamento, o id do campo)."""
+        return self._issue_fields
 
     def resync(self, worklog_ids: list, dry_run: bool = False) -> SyncResult:
         """Reimporta worklogs específicos (pela lista de ids), regravando o
@@ -304,8 +333,9 @@ class SyncEngine:
             result.skipped += 1
             return
 
-        if project_key in self._routing_projects:
-            project_id = self._resolve_department_project(issue, issue_key, result)
+        rule = self._rules.get(project_key)
+        if rule is not None:
+            project_id = self._resolve_routed_project(rule, issue, issue_key, result, dry_run)
         else:
             project_id = self._ensure_project(project_key, project["name"], result, dry_run)
         if project_id is None:
@@ -451,51 +481,175 @@ class SyncEngine:
         self._project_cache[key] = project_id
         return project_id
 
-    def _resolve_department_project(
-        self, issue: dict, issue_key: str, result: SyncResult
-    ) -> int | None:
-        """Nos projetos com roteamento por departamento, o projeto Odoo vem do
-        valor do campo da issue (ex.: 'Departamento Dexterity'), nunca da key.
-        Nada é criado automaticamente: o projeto Odoo precisa existir."""
-        if self._dept_field_id is None:
-            return None  # aviso único já emitido no início da execução
+    # ---------------------------------------------- projetos roteados
 
-        dept = _field_text(issue["fields"].get(self._dept_field_id))
-        if not dept:
-            if issue_key not in self._error_issues:
-                self._error_issues.add(issue_key)
-                result.error(
+    def _routed_destination(self, rule: RoutingRule, issue: dict) -> Destination | None:
+        """Aplica a regra (routing.resolve_destination) à issue. None quando o
+        campo de departamento não existe no Jira (aviso já emitido)."""
+        fields = issue["fields"]
+        project = fields["project"]
+        if rule.mode == "departamento":
+            if self._dept_field_id is None:
+                return None
+            dept = _field_text(fields.get(self._dept_field_id))
+            values = [dept] if dept else []
+        else:
+            values = _component_names(fields.get("components"))
+        return resolve_destination(
+            rule, str(project.get("key", "")), str(project.get("name", "")), values
+        )
+
+    def expected_destination(self, issue: dict) -> dict:
+        """Onde os apontamentos desta issue devem estar no Odoo, segundo o
+        de-para — sem consultar o Odoo: {"name": nome exato} ou
+        {"marker": "[KEY]"} ou {"error": motivo}. Usado pelo fechamento."""
+        project = issue["fields"]["project"]
+        key = str(project.get("key", "")).upper()
+        expected = {"name": None, "marker": None, "error": None}
+        rule = self._rules.get(key)
+        if rule is None:
+            mapped = self.cfg.project_map.get(key)
+            if mapped:
+                expected["name"] = mapped
+            else:
+                expected["marker"] = f"[{key}]"
+            return expected
+
+        dest = self._routed_destination(rule, issue)
+        if dest is None:
+            expected["error"] = f"campo '{self.cfg.department_field}' não encontrado no Jira"
+        elif dest.kind == "nome":
+            expected["name"] = dest.name
+        elif dest.kind == "vazio" and rule.empty == "projeto":
+            default = self.cfg.project_map.get(key)
+            if default:
+                expected["name"] = default
+            else:
+                expected["error"] = (
+                    f"issue sem {rule.mode} e sem projeto Odoo padrão no de-para"
+                )
+        elif dest.kind == "vazio":
+            if rule.mode == "departamento":
+                expected["error"] = f"campo '{self.cfg.department_field}' vazio na issue"
+            else:
+                expected["error"] = "issue sem componente no Jira"
+        elif dest.kind == "multiplo":
+            expected["error"] = (
+                f"issue com mais de um componente ({', '.join(dest.values)})"
+            )
+        else:  # sem_regra
+            expected["error"] = (
+                f"{rule.mode} '{dest.values[0]}' sem projeto Odoo no de-para"
+            )
+        return expected
+
+    def _issue_error(self, issue_key: str, message: str, result: SyncResult) -> None:
+        """Erro que exige correção na issue — reportado uma vez por issue."""
+        if issue_key not in self._error_issues:
+            self._error_issues.add(issue_key)
+            result.error(message)
+
+    def _resolve_routed_project(
+        self,
+        rule: RoutingRule,
+        issue: dict,
+        issue_key: str,
+        result: SyncResult,
+        dry_run: bool,
+    ) -> int | None:
+        """Nos projetos roteados, o projeto Odoo vem do valor da issue
+        (departamento ou componente), nunca da key. Nada é criado
+        automaticamente: o projeto Odoo precisa existir."""
+        dest = self._routed_destination(rule, issue)
+        if dest is None:
+            return None  # aviso único já emitido no início da execução
+        project = issue["fields"]["project"]
+        key = str(project.get("key", "")).upper()
+        dept = rule.mode == "departamento"
+        retry = (
+            "Os apontamentos dela foram pulados e entrarão na próxima "
+            "sincronização após a correção."
+        )
+
+        if dest.kind == "vazio" and rule.empty == "projeto":
+            # padrão do componente: issue sem valor cai no projeto Odoo da key
+            if key not in self.cfg.project_map:
+                warned = f"padrao::{key}"
+                if warned not in self._warned_values:
+                    self._warned_values.add(warned)
+                    result.warn(
+                        f"projeto Jira {key}: issue sem "
+                        f"{'departamento' if dept else 'componente'} e sem projeto "
+                        "Odoo padrão no de-para — worklogs pulados"
+                    )
+                return None
+            return self._ensure_project(key, str(project.get("name", "")), result, dry_run)
+
+        if dest.kind == "vazio":
+            if dept:
+                self._issue_error(
+                    issue_key,
                     f"ERRO {issue_key}: o campo '{self.cfg.department_field}' está "
                     "vazio no Jira — preencha o Departamento Dexterity na issue. "
                     "Os apontamentos dela foram pulados e entrarão na próxima "
-                    "sincronização após a correção."
+                    "sincronização após a correção.",
+                    result,
+                )
+            else:
+                self._issue_error(
+                    issue_key,
+                    f"ERRO {issue_key}: a issue não tem componente no Jira — "
+                    f"preencha o componente. {retry}",
+                    result,
                 )
             return None
 
-        odoo_name = self.cfg.department_map.get(dept.lower())
-        if not odoo_name and self.cfg.department_concat:
-            # padrão da planilha: "ITPR | Tarefas Avulsas | FI - Financeiro"
-            project_name = str(issue["fields"]["project"].get("name", "")).strip()
-            odoo_name = f"{project_name} | {dept}"
-        if not odoo_name:
-            if dept.lower() not in self._warned_departments:
-                self._warned_departments.add(dept.lower())
-                result.warn(
-                    f"departamento '{dept}' sem projeto Odoo no de-para "
-                    "(seção roteamento por departamento) — worklogs pulados"
-                )
+        if dest.kind == "multiplo":
+            self._issue_error(
+                issue_key,
+                f"ERRO {issue_key}: a issue tem mais de um componente "
+                f"({', '.join(dest.values)}) — deixe apenas um para definir o "
+                f"projeto Odoo. {retry}",
+                result,
+            )
             return None
 
+        value = dest.values[0]
+        if dest.kind == "sem_regra":
+            if dept:
+                if value.lower() not in self._warned_departments:
+                    self._warned_departments.add(value.lower())
+                    result.warn(
+                        f"departamento '{value}' sem projeto Odoo no de-para "
+                        "(seção roteamento por departamento) — worklogs pulados"
+                    )
+            else:
+                warned = f"componente::{key}::{value.lower()}"
+                if warned not in self._warned_values:
+                    self._warned_values.add(warned)
+                    result.warn(
+                        f"componente '{value}' ({key}) sem projeto Odoo no de-para "
+                        "— worklogs pulados"
+                    )
+            return None
+
+        odoo_name = dest.name
         cache_key = f"dept::{odoo_name}"
         if cache_key in self._project_cache:
             return self._project_cache[cache_key]
         rows = self._search_active_first("project.project", [("name", "=", odoo_name)], ["name"])
         project_id = rows[0]["id"] if rows else None
         if project_id is None:
-            result.warn(
-                f"departamento '{dept}' aponta para o projeto '{odoo_name}', mas ele "
-                "não existe no Odoo (nem arquivado); worklogs serão pulados"
-            )
+            if dept:
+                result.warn(
+                    f"departamento '{value}' aponta para o projeto '{odoo_name}', mas ele "
+                    "não existe no Odoo (nem arquivado); worklogs serão pulados"
+                )
+            else:
+                result.warn(
+                    f"componente '{value}' aponta para o projeto '{odoo_name}', mas ele "
+                    "não existe no Odoo (nem arquivado); worklogs serão pulados"
+                )
         self._project_cache[cache_key] = project_id
         return project_id
 

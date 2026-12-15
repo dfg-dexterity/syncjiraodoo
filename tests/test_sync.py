@@ -509,3 +509,199 @@ class DepartmentConcatTest(unittest.TestCase):
         self.assertEqual((result.created, result.skipped), (0, 1))
         self.assertIn("ITPR | Tarefas Avulsas | RH - Pessoas & Cultura",
                       " ".join(result.warnings))
+
+
+class ComponentRoutingTest(unittest.TestCase):
+    """Categorias IMI/IPA: projeto Odoo = "Projeto Jira | Componente"."""
+
+    def make_engine(self, components, odoo_projects=None, issues=None, **cfg):
+        comps = None if components is None else [{"name": c} for c in components]
+        issue = make_issue(
+            key="JI-10",
+            summary="Painel de horas",
+            project_key="JI",
+            project_name="IMI | Desenvolvimentos Claude",
+            extra_fields={"components": comps},
+        )
+        self.odoo = make_odoo_with_employee()
+        if odoo_projects:
+            self.odoo.data["project.project"] = odoo_projects
+        self.jira = FakeJira([make_worklog(issue_id="950")], issues or {"950": issue})
+        values = dict(
+            component_projects=["JI"],
+            component_concat=True,
+            component_empty="projeto",
+        )
+        values.update(cfg)
+        return SyncEngine(self.jira, self.odoo, make_config(**values))
+
+    def test_concatenates_project_name_and_component(self):
+        engine = self.make_engine(
+            ["Dexterity Hub"],
+            odoo_projects=[{"id": 70, "name": "IMI | Desenvolvimentos Claude | Dexterity Hub"}],
+        )
+        result = engine.run(SINCE)
+        self.assertEqual(result.created, 1)
+        self.assertEqual((result.warnings, result.errors), ([], []))
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 70)
+        # nada criado pela key
+        self.assertEqual(len(self.odoo.data["project.project"]), 1)
+
+    def test_project_exception_wins_over_global(self):
+        engine = self.make_engine(
+            ["Dexterity Hub"],
+            odoo_projects=[{"id": 71, "name": "Jira Insights"}, {"id": 72, "name": "Hub Global"}],
+            component_map={"dexterity hub": "Hub Global"},
+            component_map_by_project={"JI": {"dexterity hub": "Jira Insights"}},
+        )
+        result = engine.run(SINCE)
+        self.assertEqual(result.created, 1)
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 71)
+
+    def test_without_component_uses_default_project(self):
+        engine = self.make_engine(
+            [],
+            odoo_projects=[{"id": 73, "name": "Desenvolvimentos Claude"}],
+            project_map={"JI": "Desenvolvimentos Claude"},
+        )
+        result = engine.run(SINCE)
+        self.assertEqual(result.created, 1)
+        self.assertEqual((result.warnings, result.errors), ([], []))
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 73)
+
+    def test_missing_components_field_counts_as_empty(self):
+        engine = self.make_engine(
+            None,
+            odoo_projects=[{"id": 73, "name": "Desenvolvimentos Claude"}],
+            project_map={"JI": "Desenvolvimentos Claude"},
+        )
+        self.assertEqual(engine.run(SINCE).created, 1)
+
+    def test_without_component_and_without_default_warns_and_skips(self):
+        engine = self.make_engine([])
+        engine.jira.worklogs["27300"] = make_worklog(wid="27300", issue_id="950")
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.skipped), (0, 2))
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.warnings, [
+            "projeto Jira JI: issue sem componente e sem projeto Odoo padrão no "
+            "de-para — worklogs pulados"
+        ])
+        self.assertNotIn("project.project", self.odoo.data)  # nada criado
+
+    def test_empty_policy_error_reported_once_per_issue(self):
+        engine = self.make_engine(
+            [], project_map={"JI": "Desenvolvimentos Claude"}, component_empty="erro"
+        )
+        engine.jira.worklogs["27300"] = make_worklog(wid="27300", issue_id="950")
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.skipped), (0, 2))
+        self.assertEqual(result.errors, [
+            "ERRO JI-10: a issue não tem componente no Jira — preencha o "
+            "componente. Os apontamentos dela foram pulados e entrarão na "
+            "próxima sincronização após a correção."
+        ])
+
+    def test_two_components_is_an_error_once_per_issue(self):
+        engine = self.make_engine(
+            ["Dexterity Hub", "Dexterity Controlling"],
+            odoo_projects=[{"id": 70, "name": "IMI | Desenvolvimentos Claude | Dexterity Hub"}],
+            project_map={"JI": "Desenvolvimentos Claude"},
+        )
+        engine.jira.worklogs["27300"] = make_worklog(wid="27300", issue_id="950")
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.skipped), (0, 2))
+        self.assertEqual(result.errors, [
+            "ERRO JI-10: a issue tem mais de um componente (Dexterity Hub, "
+            "Dexterity Controlling) — deixe apenas um para definir o projeto "
+            "Odoo. Os apontamentos dela foram pulados e entrarão na próxima "
+            "sincronização após a correção."
+        ])
+
+    def test_target_missing_in_odoo_warns(self):
+        engine = self.make_engine(["Outros desenvolvimentos ou Skills"])
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.skipped), (0, 1))
+        self.assertEqual(result.warnings, [
+            "componente 'Outros desenvolvimentos ou Skills' aponta para o projeto "
+            "'IMI | Desenvolvimentos Claude | Outros desenvolvimentos ou Skills', "
+            "mas ele não existe no Odoo (nem arquivado); worklogs serão pulados"
+        ])
+
+    def test_component_without_rule_warns(self):
+        engine = self.make_engine(["Dexterity Hub"], component_concat=False)
+        result = engine.run(SINCE)
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(result.warnings, [
+            "componente 'Dexterity Hub' (JI) sem projeto Odoo no de-para — worklogs pulados"
+        ])
+
+    def test_project_outside_routing_is_untouched(self):
+        # issue com componente, mas projeto CDV fora do roteamento: segue a key
+        issue = make_issue(extra_fields={"components": [{"name": "Dexterity Hub"}]})
+        engine = self.make_engine(
+            ["x"], issues={"950": issue},
+            odoo_projects=[{"id": 50, "name": "Casa dos Ventos"}],
+            project_map={"CDV": "Casa dos Ventos"},
+        )
+        result = engine.run(SINCE)
+        self.assertEqual(result.created, 1)
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 50)
+
+    def test_engine_requests_components_field(self):
+        engine = self.make_engine(["Dexterity Hub"])
+        self.assertIn("components", engine.issue_fields)
+
+    def test_restrict_includes_component_keys(self):
+        from sync_jira_odoo.mapping import Mapping
+
+        cfg = make_config()
+        cfg.apply_mapping(Mapping(
+            restrict_to_mapped_projects=True,
+            projects=[{"odoo": "X", "jira": ["CDV"]}],
+            department_routing={"field": "Departamento Dexterity", "projects": ["TAD"]},
+            component_routing={"projects": ["JI", "DD"], "concat": True},
+        ))
+        self.assertEqual(cfg.jira_project_keys, ["CDV", "DD", "JI", "TAD"])
+        self.assertEqual(cfg.component_empty, "projeto")
+        self.assertEqual(cfg.department_empty, "erro")
+        self.assertEqual([r.mode for r in cfg.routing_rules()], ["departamento", "componente"])
+
+
+class DepartmentPerProjectExceptionTest(unittest.TestCase):
+    """Exceções por projeto e política "empty" também valem no departamento."""
+
+    FIELD_ID = "customfield_10052"
+
+    def make_engine(self, dept_value, **cfg):
+        issue = make_issue(
+            key="TAD-1", project_key="TAD", project_name="ITPR | Tarefas Avulsas",
+            extra_fields={self.FIELD_ID: dept_value},
+        )
+        self.odoo = make_odoo_with_employee()
+        self.odoo.data["project.project"] = [
+            {"id": 80, "name": "Financeiro Especial"},
+            {"id": 81, "name": "DXT - Tarefas Avulsas"},
+        ]
+        jira = FakeJira([make_worklog(issue_id="960")], {"960": issue},
+                        fields={"Departamento Dexterity": self.FIELD_ID})
+        values = dict(department_field="Departamento Dexterity",
+                      department_projects=["TAD"], department_concat=True)
+        values.update(cfg)
+        return SyncEngine(jira, self.odoo, make_config(**values))
+
+    def test_per_project_exception(self):
+        engine = self.make_engine(
+            {"value": "FI - Financeiro"},
+            department_map_by_project={"TAD": {"fi - financeiro": "Financeiro Especial"}},
+        )
+        self.assertEqual(engine.run(SINCE).created, 1)
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 80)
+
+    def test_empty_department_can_use_default_project(self):
+        engine = self.make_engine(
+            None, department_empty="projeto", project_map={"TAD": "DXT - Tarefas Avulsas"}
+        )
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.errors), (1, []))
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 81)

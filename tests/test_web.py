@@ -390,3 +390,203 @@ class ClosingEndpointsTest(WebTest):
         self.assertEqual(data["detail"]["id"], "mes:2026-06-01")
         status, data = self._request("/api/closings?id=dia:2026-06-08")
         self.assertEqual(data["detail"]["label"], "dia 08/06/2026")
+
+
+class CatalogEndpointsTest(WebTest):
+    """Catálogo do de-para e criação de projetos no Odoo, com dublês."""
+
+    def fakes(self):
+        from .fakes import FakeJira, FakeOdoo
+
+        jira = FakeJira(
+            [], {},
+            fields={"Departamento Dexterity": "customfield_10924"},
+            projects=[
+                {"key": "TAD", "name": "ITPR | Tarefas Avulsas", "category": "ITPR | Interno"},
+                {"key": "JI", "name": "IMI | Desenvolvimentos Claude",
+                 "category": "IPA | Interno - Produtos"},
+                {"key": "CDV", "name": "~ARQ | Casa dos Ventos", "category": "ARQ | Arquivado"},
+            ],
+            components={"JI": ["Dexterity Hub", "Dexterity Controlling"]},
+            options={"customfield_10924": ["TI - Tecnologia", "FI - Financeiro"]},
+        )
+        odoo = FakeOdoo({
+            "project.project": [
+                {"id": 1, "name": "Casa dos Ventos"},
+                {"id": 2, "name": "Projeto Velho", "active": False},
+            ],
+            "hr.employee": [
+                {"id": 7, "name": "Diego Gozer", "work_email": "diego@dexterityit.com.br"},
+            ],
+        })
+        return jira, odoo
+
+    def patch_clients(self, jira, odoo):
+        return unittest.mock.patch.object(
+            self.runner, "catalog_clients", return_value=(jira, odoo)
+        )
+
+    def test_state_and_mapping_roundtrip_with_component_routing(self):
+        status, state = self._request("/api/state")
+        self.assertEqual(state["mapping"]["component_routing"], {})
+        routing = {"projects": ["JI"], "concat": True, "empty": "projeto",
+                   "map": [{"componente": "Dexterity Hub", "odoo": "Jira Insights",
+                            "projeto": "JI"}]}
+        body = {"projects": [{"odoo": "Casa dos Ventos", "jira": ["CDV"]}], "users": [],
+                "component_routing": routing}
+        status, data = self._request("/api/mapping", body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(Mapping.load(self.mapping_path).component_routing, routing)
+        status, state = self._request("/api/state")
+        self.assertEqual(state["mapping"]["component_routing"], routing)
+
+    def test_mapping_rejects_invalid_component_routing(self):
+        body = {"projects": [], "users": [],
+                "component_routing": {"projects": ["JI"], "empty": "talvez", "map": []}}
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request("/api/mapping", body)
+        self.assertEqual(ctx.exception.code, 400)
+        errors = json.loads(ctx.exception.read())["errors"]
+        self.assertTrue(any("empty" in e for e in errors), errors)
+
+    def test_catalog_shape(self):
+        jira, odoo = self.fakes()
+        with self.patch_clients(jira, odoo):
+            status, data = self._request("/api/catalog")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["errors"], [])
+        by_key = {p["key"]: p for p in data["jira_projects"]}
+        self.assertEqual(by_key["JI"]["prefix"], "IMI")
+        self.assertEqual(by_key["JI"]["allowed_modes"], ["projeto", "componente"])
+        self.assertEqual(by_key["JI"]["suggested_mode"], "componente")
+        self.assertEqual(by_key["JI"]["components"], ["Dexterity Controlling", "Dexterity Hub"])
+        self.assertEqual(by_key["CDV"]["prefix"], "ARQ")
+        self.assertEqual(by_key["TAD"]["suggested_mode"], "departamento")
+        self.assertEqual(data["departments"], ["FI - Financeiro", "TI - Tecnologia"])
+        self.assertEqual(jira.option_calls[0], ("customfield_10924", "TAD"))
+        self.assertEqual(data["odoo_projects"], [
+            {"name": "Casa dos Ventos", "active": True},
+            {"name": "Projeto Velho", "active": False},
+        ])
+        self.assertEqual(data["odoo_employees"][0]["email"], "diego@dexterityit.com.br")
+        self.assertEqual(data["sources"], {
+            "jira_projects": True, "odoo_projects": True, "odoo_employees": True,
+        })
+
+    def test_catalog_is_cached_until_refresh(self):
+        jira, odoo = self.fakes()
+        with self.patch_clients(jira, odoo) as fake:
+            self._request("/api/catalog")
+            self._request("/api/catalog")
+            self.assertEqual(fake.call_count, 1)
+            self._request("/api/catalog?refresh=1")
+            self.assertEqual(fake.call_count, 2)
+
+    def test_catalog_tolerates_jira_and_odoo_failures(self):
+        jira, odoo = self.fakes()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("fora do ar")
+
+        jira.list_projects = boom
+        jira.find_field_id = boom
+        odoo.search_read = boom
+        with self.patch_clients(jira, odoo):
+            status, data = self._request("/api/catalog?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual((data["jira_projects"], data["departments"]), ([], []))
+        self.assertEqual((data["odoo_projects"], data["odoo_employees"]), ([], []))
+        self.assertEqual(len(data["errors"]), 4)
+        self.assertEqual(set(data["sources"].values()), {False})
+        self.assertTrue(all("fora do ar" in e for e in data["errors"]))
+
+    def test_catalog_component_failure_affects_only_that_project(self):
+        jira, odoo = self.fakes()
+        original = jira.project_components
+
+        def components(key):
+            if key == "TAD":
+                raise RuntimeError("sem permissão")
+            return original(key)
+
+        jira.project_components = components
+        with self.patch_clients(jira, odoo):
+            status, data = self._request("/api/catalog?refresh=1")
+        by_key = {p["key"]: p for p in data["jira_projects"]}
+        self.assertEqual(len(by_key["JI"]["components"]), 2)
+        self.assertEqual(by_key["TAD"]["components"], [])
+        self.assertEqual(len(data["errors"]), 1)
+        self.assertIn("TAD", data["errors"][0])
+
+    def test_catalog_without_credentials(self):
+        saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(("JIRA_", "ODOO_"))}
+        try:
+            status, data = self._request("/api/catalog?refresh=1")
+        finally:
+            os.environ.update(saved)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["jira_projects"], [])
+        self.assertTrue(data["errors"])
+
+    def test_catalog_requires_login(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request("/api/catalog", cookie=None)
+        self.assertEqual(ctx.exception.code, 401)
+
+    def test_create_odoo_projects_creates_only_missing(self):
+        jira, odoo = self.fakes()
+        names = ["Casa dos Ventos", "Projeto Velho", "IMI | Desenvolvimentos Claude | Dexterity Hub"]
+        with self.patch_clients(jira, odoo):
+            self._request("/api/catalog")
+            status, data = self._request("/api/odoo-projects", {"names": names})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["created"], ["IMI | Desenvolvimentos Claude | Dexterity Hub"])
+        self.assertEqual(data["existing"], ["Casa dos Ventos", "Projeto Velho"])
+        new = odoo.data["project.project"][-1]
+        self.assertEqual(new["name"], "IMI | Desenvolvimentos Claude | Dexterity Hub")
+        self.assertTrue(new["allow_timesheets"])
+        self.assertEqual(len(odoo.data["project.project"]), 3)
+        self.assertIsNone(self.runner._catalog)  # cache invalidado
+
+    def test_create_odoo_projects_validates_names(self):
+        jira, odoo = self.fakes()
+        with self.patch_clients(jira, odoo):
+            for body in ({"names": []}, {"names": "x"}, {"names": [""]},
+                         {"names": ["x" * 201]}, {"names": [f"P{i}" for i in range(51)]}):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    self._request("/api/odoo-projects", body)
+                self.assertEqual(ctx.exception.code, 400, body)
+        self.assertEqual(len(odoo.data["project.project"]), 2)
+
+    def test_create_odoo_projects_reports_odoo_failure(self):
+        from sync_jira_odoo.odoo_client import OdooError
+
+        jira, odoo = self.fakes()
+
+        def fail(model, vals):
+            raise OdooError("project.project.create: acesso negado")
+
+        odoo.create = fail
+        with self.patch_clients(jira, odoo):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._request("/api/odoo-projects", {"names": ["Novo"]})
+        self.assertEqual(ctx.exception.code, 502)
+        self.assertIn("acesso negado", json.loads(ctx.exception.read())["error"])
+
+    def test_create_odoo_projects_admin_only(self):
+        self._request("/api/users", {"email": "membro@exemplo.com.br", "senha": "senha-forte-123"})
+        member = self._login("membro@exemplo.com.br", "senha-forte-123")
+        jira, odoo = self.fakes()
+        with self.patch_clients(jira, odoo):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._request("/api/odoo-projects", {"names": ["Novo"]}, cookie=member)
+        self.assertEqual(ctx.exception.code, 403)
+        self.assertEqual(len(odoo.data["project.project"]), 2)
+
+    def test_create_odoo_projects_requires_login(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request("/api/odoo-projects", {"names": ["Novo"]}, cookie=None)
+        self.assertEqual(ctx.exception.code, 401)

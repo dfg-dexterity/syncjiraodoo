@@ -10,6 +10,8 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from .routing import RoutingRule
+
 
 class ConfigError(RuntimeError):
     pass
@@ -62,6 +64,43 @@ class Config:
     department_map: dict[str, str] = field(default_factory=dict)
     # monta o nome do projeto Odoo como "<projeto Jira> | <departamento>"
     department_concat: bool = False
+    # issue sem departamento: "erro" (padrão) ou "projeto" (projeto padrão da key)
+    department_empty: str = "erro"
+    # exceções restritas a um projeto Jira: {KEY: {valor minúsculo: projeto Odoo}};
+    # department_map acima guarda as globais
+    department_map_by_project: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Roteamento por componente da issue (categorias IMI/IPA) — mesma regra
+    # do departamento, com o componente no lugar do campo
+    component_projects: list[str] = field(default_factory=list)
+    component_map: dict[str, str] = field(default_factory=dict)
+    component_map_by_project: dict[str, dict[str, str]] = field(default_factory=dict)
+    component_concat: bool = False
+    component_empty: str = "projeto"
+
+    def routing_rules(self) -> list[RoutingRule]:
+        """Regras de roteamento (departamento, componente) montadas a partir
+        dos campos acima; projetos sem regra seguem o de-para por key."""
+        rules: list[RoutingRule] = []
+        if self.department_projects:
+            rules.append(RoutingRule(
+                mode="departamento",
+                projects=frozenset(k.strip().upper() for k in self.department_projects),
+                concat=self.department_concat,
+                empty=self.department_empty,
+                map_by_project=dict(self.department_map_by_project),
+                map_global=dict(self.department_map),
+                field=self.department_field,
+            ))
+        if self.component_projects:
+            rules.append(RoutingRule(
+                mode="componente",
+                projects=frozenset(k.strip().upper() for k in self.component_projects),
+                concat=self.component_concat,
+                empty=self.component_empty,
+                map_by_project=dict(self.component_map_by_project),
+                map_global=dict(self.component_map),
+            ))
+        return rules
 
     def apply_mapping(self, mapping) -> None:
         """Mescla uma tabela de-para (mapping.json); o arquivo tem precedência
@@ -72,9 +111,18 @@ class Config:
         self.department_projects = mapping.department_projects()
         self.department_map = mapping.department_map()
         self.department_concat = mapping.department_concat()
+        self.department_empty = mapping.department_empty()
+        self.department_map_by_project = mapping.department_map_by_project()
+        self.component_projects = mapping.component_projects()
+        self.component_map = mapping.component_map()
+        self.component_map_by_project = mapping.component_map_by_project()
+        self.component_concat = mapping.component_concat()
+        self.component_empty = mapping.component_empty()
         if mapping.restrict_to_mapped_projects and not self.jira_project_keys:
             self.jira_project_keys = sorted(
-                set(mapping.project_map()) | set(self.department_projects)
+                set(mapping.project_map())
+                | set(self.department_projects)
+                | set(self.component_projects)
             )
 
     @classmethod

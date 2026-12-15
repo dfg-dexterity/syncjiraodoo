@@ -176,5 +176,18 @@
     ],
     "concat": true,
     "map": []
+  },
+  "component_routing": {
+    "projects": [
+      "BPRACT",
+      "DD",
+      "DU",
+      "JI",
+      "OJ",
+      "PPD"
+    ],
+    "concat": true,
+    "empty": "projeto",
+    "map": []
   }
 }

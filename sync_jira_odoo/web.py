@@ -27,6 +27,7 @@ from datetime import date
 from http.cookies import SimpleCookie
 
 from . import auth, storage
+from .catalog import build_catalog, create_odoo_projects, empty_catalog
 from .closing import PERIOD_KINDS, PeriodClosing
 from .config import Config, ConfigError
 from .envfile import DEFAULT_ENV_FILE, load_env_file, save_env_file
@@ -34,7 +35,7 @@ from .github_client import DEFAULT_BUG_REPO, GitHubError, create_issue
 from .jira_client import JiraClient
 from .logsetup import DEFAULT_RUN_LOG_FILE, configure_logging
 from .mapping import Mapping
-from .odoo_client import OdooClient
+from .odoo_client import OdooClient, OdooError
 from .scheduler import (
     DEFAULT_SCHEDULE_FILE,
     Scheduler,
@@ -55,6 +56,8 @@ CONFIG_KEYS = (
 SECRET_KEYS = {"ODOO_API_KEY", "JIRA_API_TOKEN", "GITHUB_TOKEN"}
 OPTIONAL_KEYS = {"DEFAULT_EMPLOYEE_EMAIL", "GITHUB_TOKEN", "GITHUB_REPO"}
 REQUIRED_KEYS = tuple(k for k in CONFIG_KEYS if k not in OPTIONAL_KEYS)
+CATALOG_TTL_SECONDS = 300  # cache do catálogo da tela de de-para
+MAX_NEW_PROJECTS = 50
 
 log = logging.getLogger("sync_jira_odoo")
 
@@ -93,6 +96,40 @@ class SyncRunner:
         self.audit: dict | None = None
         self.log_buffer: collections.deque[str] = collections.deque(maxlen=400)
         log.addHandler(_BufferHandler(self.log_buffer))
+        # catálogo da tela de de-para (projetos/componentes do Jira, projetos e
+        # funcionários do Odoo), em memória por CATALOG_TTL_SECONDS
+        self.catalog_lock = threading.Lock()
+        self._catalog: dict | None = None
+        self._catalog_at = 0.0
+
+    def catalog_clients(self) -> tuple[JiraClient, OdooClient]:
+        """Clientes para o catálogo; levanta ConfigError sem credenciais."""
+        cfg = Config.from_env()
+        return (
+            JiraClient(cfg.jira_url, cfg.jira_user, cfg.jira_api_token, timeout=30),
+            OdooClient(cfg.odoo_url, cfg.odoo_db, cfg.odoo_user, cfg.odoo_api_key),
+        )
+
+    def catalog(self, refresh: bool = False) -> dict:
+        """Catálogo do de-para, do cache quando ainda é recente."""
+        with self.catalog_lock:
+            fresh = time.monotonic() - self._catalog_at < CATALOG_TTL_SECONDS
+            if self._catalog is not None and fresh and not refresh:
+                return self._catalog
+            try:
+                jira, odoo = self.catalog_clients()
+            except ConfigError as exc:
+                # sem cache: a tela mostra o motivo e tenta de novo depois
+                return empty_catalog(ok=False, errors=[f"conexões não configuradas: {exc}"])
+            catalog = build_catalog(jira, odoo, Mapping.load(self.mapping_path))
+            self._catalog = catalog
+            self._catalog_at = time.monotonic()
+            return catalog
+
+    def invalidate_catalog(self) -> None:
+        with self.catalog_lock:
+            self._catalog = None
+            self._catalog_at = 0.0
 
     def _acquire(self) -> bool:
         with self.lock:
@@ -396,6 +433,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/audit":
             self._send_json({"running": runner.running, "audit": runner.audit})
             return
+        if parsed.path == "/api/catalog":
+            refresh = (parse_qs(parsed.query).get("refresh") or ["0"])[0] == "1"
+            self._send_json(runner.catalog(refresh=refresh))
+            return
         if parsed.path == "/api/closings":
             closings = storage.read_closings(runner.closings_path)
             wanted = (parse_qs(parsed.query).get("id") or [None])[0]
@@ -456,6 +497,7 @@ class Handler(BaseHTTPRequestHandler):
                         "projects": mapping.projects,
                         "users": mapping.users,
                         "department_routing": mapping.department_routing,
+                        "component_routing": mapping.component_routing,
                     },
                     "history": list(reversed(history[-50:])),
                     "log": list(runner.log_buffer),
@@ -631,6 +673,9 @@ class Handler(BaseHTTPRequestHandler):
             log.info("bug reportado por %s: %s", user["email"], issue_url)
             self._send_json({"ok": True, "url": issue_url})
             return
+        if self.path == "/api/odoo-projects":
+            self._create_odoo_projects(user)
+            return
         if self.path in ("/api/users", "/api/users/delete"):
             if not user["admin"]:
                 self._send_json({"error": "somente administradores"}, status=403)
@@ -670,7 +715,8 @@ class Handler(BaseHTTPRequestHandler):
                 restrict_to_mapped_projects=bool(data.get("restrict_to_mapped_projects")),
                 projects=list(data.get("projects", [])),
                 users=list(data.get("users", [])),
-                department_routing=dict(data.get("department_routing", {})),
+                department_routing=dict(data.get("department_routing") or {}),
+                component_routing=dict(data.get("component_routing") or {}),
             )
             errors = mapping.validate()
             if errors:
@@ -704,6 +750,52 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "detail": str(exc)})
         else:
             self._send_json({"error": "não encontrado"}, status=404)
+
+
+    def _create_odoo_projects(self, user: dict) -> None:
+        """Cria no Odoo os projetos de destino que faltam (só administrador)."""
+        if not user["admin"]:
+            self._send_json({"ok": False, "error": "somente administradores"}, status=403)
+            return
+        data = self._read_json()
+        raw = data.get("names")
+        if not isinstance(raw, list):
+            self._send_json({"ok": False, "error": "informe a lista de nomes"}, 400)
+            return
+        names: list[str] = []
+        for item in raw:
+            name = str(item or "").strip()
+            if not name or len(name) > 200:
+                self._send_json(
+                    {"ok": False, "error": "cada nome deve ter de 1 a 200 caracteres"}, 400
+                )
+                return
+            if name not in names:
+                names.append(name)
+        if not 1 <= len(names) <= MAX_NEW_PROJECTS:
+            self._send_json(
+                {"ok": False, "error": f"informe de 1 a {MAX_NEW_PROJECTS} nomes"}, 400
+            )
+            return
+        runner = self.server.runner
+        try:
+            _, odoo = runner.catalog_clients()
+        except ConfigError as exc:
+            self._send_json({"ok": False, "error": f"conexões não configuradas: {exc}"}, 400)
+            return
+        try:
+            outcome = create_odoo_projects(odoo, names)
+        except (OdooError, OSError) as exc:
+            log.error("criação de projetos no Odoo pedida por %s falhou: %s", user["email"], exc)
+            self._send_json({"ok": False, "error": str(exc)}, 502)
+            return
+        finally:
+            runner.invalidate_catalog()
+        log.info(
+            "projetos criados no Odoo por %s: %s (já existiam: %s)",
+            user["email"], outcome["created"] or "nenhum", outcome["existing"] or "nenhum",
+        )
+        self._send_json({"ok": True, **outcome})
 
 
 LOGIN_HTML = r"""<!doctype html>
@@ -935,6 +1027,50 @@ INDEX_HTML = r"""<!doctype html>
     background: #111827; color: #e5e7eb; padding: .9rem; border-radius: 9px;
     max-height: 300px; overflow: auto; font-size: .76rem;
   }
+  .hidden { display: none !important; }
+  .legend {
+    display: grid; gap: .2rem; font-size: .82rem; background: var(--surface-2);
+    border-radius: 10px; padding: .6rem .85rem; margin: .4rem 0 .8rem;
+  }
+  .mapbar { display: flex; flex-wrap: wrap; gap: .5rem .8rem; align-items: center; margin-bottom: .6rem; font-size: .84rem; }
+  .mapbar input[type=search], input.txt, .rulesbox select {
+    font: inherit; font-size: .84rem; padding: .3rem .55rem; border: 1px solid var(--line-strong);
+    border-radius: 8px; background: var(--surface); color: var(--ink);
+  }
+  .mapbar input[type=search] { min-width: 220px; }
+  .banner {
+    padding: .55rem .9rem; border-radius: 10px; background: var(--warn-bg); color: var(--warn);
+    font-size: .85rem; margin-bottom: .6rem; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center;
+  }
+  .missing-list { flex-basis: 100%; display: grid; gap: .15rem; max-height: 220px; overflow: auto; color: var(--ink); }
+  .missing-list label { font-size: .82rem; }
+  .maptable { min-width: 860px; }
+  .maptable td { vertical-align: middle; }
+  .maptable td input[type=text], .maptable select {
+    width: 100%; font: inherit; font-size: .84rem; padding: .25rem .45rem;
+    border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); color: var(--ink);
+  }
+  .maptable td input:disabled, .maptable select:disabled { background: var(--surface-2); }
+  .maptable tr.grp td { background: var(--surface-2); font-weight: 700; font-size: .8rem; }
+  .maptable tr.off td { opacity: .5; }
+  .maptable tr.sub td { font-size: .82rem; background: var(--bg); }
+  .maptable tr.sub td:nth-child(2) { padding-left: 1.4rem; }
+  .maptable .pname { font-weight: 600; }
+  .maptable .key { font-family: var(--mono); font-size: .74rem; color: var(--muted); margin-right: .35rem; }
+  .maptable .tag {
+    font-size: .68rem; font-weight: 700; padding: .02rem .4rem; border-radius: 6px;
+    background: var(--jira-bg); color: var(--jira); margin-right: .35rem;
+  }
+  .maptable .pattern { font-size: .8rem; color: var(--muted); }
+  .maptable .pattern + input[type=text] { margin-top: .25rem; }
+  .maptable td input[type=text] + button.link { display: block; margin-top: .3rem; }
+  .maptable .st { font-size: .8rem; display: block; }
+  button.link { border: none; background: none; padding: 0; font-size: .8rem; color: var(--jira); font-weight: 600; }
+  button.link:hover { background: none; text-decoration: underline; }
+  .rulesbox { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; margin-top: 1rem; }
+  @media (max-width: 760px) { .rulesbox { grid-template-columns: 1fr; } }
+  .rulesbox label { display: block; font-size: .84rem; margin-top: .45rem; }
+  .rulesbox .muted { display: block; margin-top: .45rem; }
   #implogFilter { padding: .4rem .6rem; min-width: 250px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; font-size: .85rem; }
 </style>
 </head>
@@ -1074,18 +1210,66 @@ INDEX_HTML = r"""<!doctype html>
 
 <!-- ============ DE-PARA ============ -->
 <section class="card" data-page="mapping">
-  <h2>De-para de projetos <span class="muted">— qual projeto do Jira vira qual projeto do Odoo</span></h2>
-  <p class="sub">Vários projetos do Jira podem apontar para o mesmo projeto do Odoo. O nome do Odoo precisa ser exatamente igual ao cadastrado lá.</p>
+  <h2>De-para de projetos <span class="muted">— em qual projeto do Odoo caem as horas de cada projeto do Jira</span></h2>
+  <div class="legend">
+    <div><b>Projeto</b> — cada projeto do Jira vai para um projeto do Odoo.
+      <span class="muted">Categorias DAMS, PAMS, DEF, DEA, PEF, PEA (e ARQ, arquivados).</span></div>
+    <div><b>Componente</b> — o projeto do Odoo depende do componente da issue:
+      "Projeto Jira | Componente". <span class="muted">Categorias IMI e IPA.</span></div>
+    <div><b>Departamento</b> — depende do campo Departamento Dexterity da issue:
+      "Projeto Jira | Departamento". <span class="muted">Categoria ITPR.</span></div>
+    <div class="muted">Regra da empresa TI-04-016: a categoria (prefixo do nome no Jira) sugere o modo; a escolha final é sua.</div>
+  </div>
+  <div class="mapbar">
+    <button class="mini" id="btnCatalog" title="busca de novo os projetos e componentes do Jira e os projetos e funcionários do Odoo">↻ Atualizar listas do Jira e do Odoo</button>
+    <button class="mini" id="btnApplyRule" title="coloca o modo sugerido nas linhas fora da regra ou nunca configuradas; não mexe nos destinos">✨ Aplicar regra da empresa</button>
+    <input type="search" id="mapFilter" placeholder="filtrar por nome ou key…">
+    <label><input type="checkbox" id="mapOnlySync"> mostrar só os que sincronizam</label>
+    <span id="catalogState" class="muted"></span>
+  </div>
+  <div id="mapMissing" class="banner hidden">
+    <span id="mapMissingText"></span>
+    <button class="mini" id="btnMissingList">ver lista</button>
+    <button class="mini" id="btnMissingCreate" title="cria no Odoo os projetos marcados na lista">➕ Criar no Odoo</button>
+    <span id="mapMissingMsg"></span>
+    <div id="mapMissingList" class="missing-list hidden"></div>
+  </div>
   <div class="table-wrap">
-  <table id="projTable">
-    <thead><tr><th style="width:45%">Projeto no Odoo (nome exato)</th>
-    <th>Projetos no Jira (keys separadas por vírgula, ex.: CDV, CCDV)</th>
-    <th style="width:2rem"></th></tr></thead>
+  <table id="projTable" class="maptable">
+    <thead><tr><th style="width:5.5rem">Sincroniza</th><th>Projeto Jira</th>
+    <th style="width:10.5rem">Modo</th><th style="width:30%">Destino no Odoo</th>
+    <th style="width:13rem">Situação</th></tr></thead>
     <tbody></tbody>
   </table>
   </div>
-  <button class="mini" onclick="addProjectRow()">+ adicionar projeto</button>
-  <label style="font-size:.85rem; margin-left:.8rem"><input type="checkbox" id="restrict"> sincronizar somente projetos mapeados</label>
+  <div class="actions" style="margin-top:.5rem">
+    <input id="addKey" class="txt" placeholder="KEY do Jira (ex.: CDV)" style="width:11rem">
+    <button class="mini" id="btnAddKey">+ adicionar projeto pela key</button>
+    <span id="addKeyMsg" style="font-size:.82rem"></span>
+  </div>
+  <div class="rulesbox">
+    <fieldset>
+      <legend>Regras do modo Departamento</legend>
+      <label>Campo na issue do Jira:
+        <input type="text" id="deptField" class="txt" placeholder="Departamento Dexterity"></label>
+      <label><input type="checkbox" id="deptConcat"> montar automaticamente <b>"Projeto Jira | Departamento"</b>
+        <span class="muted">(ex.: ITPR | Tarefas Avulsas | FI - Financeiro)</span></label>
+      <label>Issue sem departamento:
+        <select id="deptEmpty"><option value="erro">erro (pula até preencher no Jira)</option>
+        <option value="projeto">usar o projeto padrão</option></select></label>
+    </fieldset>
+    <fieldset>
+      <legend>Regras do modo Componente</legend>
+      <label><input type="checkbox" id="compConcat"> montar automaticamente <b>"Projeto Jira | Componente"</b>
+        <span class="muted">(ex.: IMI | Desenvolvimentos Claude | Dexterity Hub)</span></label>
+      <label>Issue sem componente:
+        <select id="compEmpty"><option value="projeto">usar o projeto padrão</option>
+        <option value="erro">erro (pula até preencher no Jira)</option></select></label>
+      <span class="muted">Issue com mais de um componente sempre vira erro.</span>
+    </fieldset>
+  </div>
+  <label style="font-size:.85rem; display:block; margin-top:.7rem">
+    <input type="checkbox" id="restrict"> sincronizar somente os projetos marcados</label>
 
   <h2 style="margin-top:1.4rem">De-para de pessoas</h2>
   <p class="sub">Quem aponta no Jira → qual funcionário recebe as horas no Odoo.</p>
@@ -1093,42 +1277,19 @@ INDEX_HTML = r"""<!doctype html>
   <table id="userTable">
     <thead><tr><th>Pessoa no Jira (e-mail ou accountId)</th>
     <th>Funcionário no Odoo (e-mail)</th><th>Nome (opcional)</th>
+    <th style="width:11rem">Situação</th>
     <th style="width:2rem"></th></tr></thead>
     <tbody></tbody>
   </table>
   </div>
   <button class="mini" onclick="addUserRow()">+ adicionar pessoa</button>
-
-  <h2 style="margin-top:1.4rem">Roteamento por departamento</h2>
-  <p class="sub">Para projetos como <b>Tarefas Avulsas</b> e <b>Tarefas Administrativas</b>, o projeto do
-  Odoo não vem da key do Jira: vem do valor do campo da issue (ex.: "Departamento Dexterity").
-  Preencha o campo, as keys desses projetos e a tabela departamento → projeto Odoo.</p>
-  <div class="actions" style="margin-bottom:.5rem">
-    <label style="font-size:.85rem">Campo na issue do Jira:
-      <input type="text" id="deptField" placeholder="Departamento Dexterity"
-             style="font:inherit; font-size:.85rem; padding:.35rem .6rem; border:1px solid var(--line-strong); border-radius:8px; min-width:220px"></label>
-    <label style="font-size:.85rem">Projetos Jira com roteamento (keys):
-      <input type="text" id="deptProjects" placeholder="TAD, RDF"
-             style="font:inherit; font-size:.85rem; padding:.35rem .6rem; border:1px solid var(--line-strong); border-radius:8px; min-width:160px"></label>
-  </div>
-  <label style="font-size:.85rem; display:block; margin-bottom:.5rem">
-    <input type="checkbox" id="deptConcat">
-    montar o projeto Odoo automaticamente como <b>"Projeto Jira | Departamento"</b>
-    (ex.: <span class="muted">ITPR | Tarefas Avulsas | FI - Financeiro</span>) —
-    a tabela abaixo vira só exceções
-  </label>
-  <div class="table-wrap">
-  <table id="deptTable">
-    <thead><tr><th>Departamento (valor exato no Jira)</th>
-    <th>Projeto no Odoo (nome exato)</th>
-    <th style="width:2rem"></th></tr></thead>
-    <tbody></tbody>
-  </table>
-  </div>
-  <button class="mini" onclick="addDeptRow()">+ adicionar departamento</button>
+  <datalist id="dlOdooProjects"></datalist>
+  <datalist id="dlOdooEmails"></datalist>
+  <datalist id="dlDepartments"></datalist>
 
   <div class="actions" style="margin-top:.8rem">
     <button id="btnSaveMapping">💾 Salvar de-para</button>
+    <span id="mapDirty" class="warn-text hidden" style="font-size:.85rem">● alterações não salvas</span>
     <span id="mapMsg" style="font-size:.85rem"></span>
   </div>
 </section>
@@ -1288,6 +1449,14 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 "use strict";
 let mappingLoaded = false;
+// de-para: modelo em memória, catálogo do Jira/Odoo e índices derivados
+let mapModel = null;
+let catalog = null;
+let catalogRequested = false;
+let mapDirty = false;
+let odooByName = null;        // nome exato do projeto → ativo? (null = lista não carregada)
+let employeesByEmail = null;  // e-mail minúsculo → funcionário (null = lista não carregada)
+const missingUnchecked = new Set();
 let wasRunning = false;
 let importLog = [];
 let currentPage = "sync";
@@ -1310,6 +1479,7 @@ function showPage(name) {
   currentPage = name;
   history.replaceState(null, "", "#" + name);
   renderPages();
+  if (name === "mapping" && !catalogRequested) loadCatalog(false);
   window.scrollTo({ top: 0 });
 }
 
@@ -1385,105 +1555,606 @@ async function testConnection() {
 }
 
 /* ---------- de-para ---------- */
-function projectRow(odoo = "", jiraKeys = "") {
-  const tr = el("tr");
-  for (const value of [odoo, jiraKeys]) {
-    const td = el("td");
-    td.appendChild(el("input", { type: "text", value }));
-    tr.appendChild(td);
-  }
-  const td = el("td");
-  const del = el("button", { className: "del", title: "remover" }, "✕");
-  del.onclick = () => tr.remove();
-  td.appendChild(del);
-  tr.appendChild(td);
-  return tr;
+// A tela é desenhada a partir de mapModel (modelo em memória) e os campos
+// escrevem nele: atualizar o catálogo, filtrar ou redesenhar não perde
+// edições ainda não salvas.
+const MODE_LABELS = { projeto: "Projeto", componente: "Componente", departamento: "Departamento" };
+const ALL_MODES = ["projeto", "componente", "departamento"];
+const PREFIX_ORDER = ["DAMS", "PAMS", "DEF", "DEA", "PEF", "PEA", "IMI", "IPA", "ITPR", "ARQ", ""];
+
+function newMapRow(key) {
+  return {
+    key, name: key, category: "", prefix: "", allowed: ALL_MODES.slice(),
+    suggested: "projeto", components: [], fromCatalog: false,
+    sync: false, mode: "projeto", dest: "", configured: false, open: false,
+    exc: { componente: {}, departamento: {} },     // valor minúsculo → {value, odoo}
+    extra: { componente: [], departamento: [] },   // valores acrescentados à mão
+  };
 }
-function userRow(jira = "", odoo = "", nome = "") {
-  const tr = el("tr");
-  for (const value of [jira, odoo, nome]) {
-    const td = el("td");
-    td.appendChild(el("input", { type: "text", value }));
-    tr.appendChild(td);
-  }
+function cell(...children) {
   const td = el("td");
-  const del = el("button", { className: "del", title: "remover" }, "✕");
-  del.onclick = () => tr.remove();
-  td.appendChild(del);
-  tr.appendChild(td);
-  return tr;
+  for (const child of children)
+    if (child != null) td.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+  return td;
 }
-function deptRow(departamento = "", odoo = "") {
-  const tr = el("tr");
-  for (const value of [departamento, odoo]) {
-    const td = el("td");
-    td.appendChild(el("input", { type: "text", value }));
-    tr.appendChild(td);
-  }
-  const td = el("td");
-  const del = el("button", { className: "del", title: "remover" }, "✕");
-  del.onclick = () => tr.remove();
-  td.appendChild(del);
-  tr.appendChild(td);
-  return tr;
+function setStatus(node, status) {
+  node.textContent = status.text;
+  node.className = "st " + (status.cls || "");
 }
-function addProjectRow() { document.querySelector("#projTable tbody").appendChild(projectRow()); }
-function addUserRow() { document.querySelector("#userTable tbody").appendChild(userRow()); }
-function addDeptRow() { document.querySelector("#deptTable tbody").appendChild(deptRow()); }
+function setDirty(value) {
+  mapDirty = value;
+  document.getElementById("mapDirty").classList.toggle("hidden", !value);
+  if (value) show("mapMsg", "");
+}
+function touch() { setDirty(true); renderMissing(); }
+function modeRules(mode) { return mode === "componente" ? mapModel.comp : mapModel.dept; }
+function valueNoun(mode) { return mode === "componente" ? "componente" : "departamento"; }
 
 function renderMapping(mapping) {
-  const projBody = document.querySelector("#projTable tbody");
-  projBody.innerHTML = "";
-  for (const row of mapping.projects)
-    projBody.appendChild(projectRow(row.odoo || "", (row.jira || []).join(", ")));
+  const m = {
+    rows: {}, restrict: !!mapping.restrict_to_mapped_projects,
+    dept: { field: "", concat: false, empty: "erro" },
+    comp: { concat: true, empty: "projeto" },
+  };
+  const row = key => (m.rows[key] = m.rows[key] || newMapRow(key));
+  for (const p of mapping.projects || [])
+    for (const k of p.jira || []) {
+      const key = String(k).trim().toUpperCase();
+      if (!key) continue;
+      const r = row(key);
+      Object.assign(r, { sync: true, configured: true, dest: String(p.odoo || "") });
+    }
+  const routings = [
+    ["departamento", mapping.department_routing || {}],
+    ["componente", mapping.component_routing || {}],
+  ];
+  for (const [mode, routing] of routings)
+    for (const k of routing.projects || []) {
+      const key = String(k).trim().toUpperCase();
+      if (key) Object.assign(row(key), { sync: true, configured: true, mode });
+    }
+  // exceções: as do projeto primeiro; as globais (arquivos antigos, sem
+  // "projeto") aparecem em todos os projetos daquele modo
+  for (const [mode, routing] of routings)
+    for (const global of [false, true])
+      for (const ex of routing.map || []) {
+        const value = String(ex[mode] || "").trim();
+        const odoo = String(ex.odoo || "").trim();
+        const proj = String(ex.projeto || "").trim().toUpperCase();
+        if (!value || !odoo || global === !!proj) continue;
+        const keys = proj ? [proj] : Object.keys(m.rows).filter(k => m.rows[k].mode === mode);
+        for (const key of keys) {
+          const r = row(key);
+          if (!r.exc[mode][value.toLowerCase()]) r.exc[mode][value.toLowerCase()] = { value, odoo };
+        }
+      }
+  const dept = mapping.department_routing || {};
+  m.dept = { field: String(dept.field || "Departamento Dexterity"), concat: !!dept.concat,
+             empty: dept.empty === "projeto" ? "projeto" : "erro" };
+  const comp = mapping.component_routing || {};
+  m.comp = { concat: comp.concat === undefined ? true : !!comp.concat,
+             empty: comp.empty === "erro" ? "erro" : "projeto" };
+  mapModel = m;
+
   const userBody = document.querySelector("#userTable tbody");
-  userBody.innerHTML = "";
-  for (const row of mapping.users)
-    userBody.appendChild(userRow(row.jira || "", row.odoo || "", row.nome || ""));
-  document.getElementById("restrict").checked = !!mapping.restrict_to_mapped_projects;
-  const routing = mapping.department_routing || {};
-  document.getElementById("deptField").value = routing.field || "";
-  document.getElementById("deptProjects").value = (routing.projects || []).join(", ");
-  document.getElementById("deptConcat").checked = !!routing.concat;
-  const deptBody = document.querySelector("#deptTable tbody");
-  deptBody.innerHTML = "";
-  for (const row of routing.map || [])
-    deptBody.appendChild(deptRow(row.departamento || "", row.odoo || ""));
+  userBody.replaceChildren();
+  for (const u of mapping.users || [])
+    userBody.appendChild(userRow(u.jira || "", u.odoo || "", u.nome || ""));
+
+  mergeCatalog();
+  renderMapControls();
+  renderProjRows();
+  setDirty(false);
 }
+function renderMapControls() {
+  document.getElementById("restrict").checked = mapModel.restrict;
+  document.getElementById("deptField").value = mapModel.dept.field;
+  document.getElementById("deptConcat").checked = mapModel.dept.concat;
+  document.getElementById("deptEmpty").value = mapModel.dept.empty;
+  document.getElementById("compConcat").checked = mapModel.comp.concat;
+  document.getElementById("compEmpty").value = mapModel.comp.empty;
+}
+
+/* catálogo ao vivo: Jira (projetos, componentes, departamentos) e Odoo */
+function mergeCatalog() {
+  if (!mapModel || !catalog) return;
+  for (const p of catalog.jira_projects || []) {
+    const r = mapModel.rows[p.key] || (mapModel.rows[p.key] = newMapRow(p.key));
+    Object.assign(r, {
+      name: p.name || p.key, category: p.category || "", prefix: p.prefix || "",
+      allowed: (p.allowed_modes && p.allowed_modes.length) ? p.allowed_modes : ALL_MODES.slice(),
+      suggested: p.suggested_mode || "projeto", components: p.components || [], fromCatalog: true,
+    });
+  }
+}
+function fillDatalist(id, values) {
+  const list = document.getElementById(id);
+  list.replaceChildren();
+  for (const value of values) list.appendChild(el("option", { value }));
+}
+function indexCatalog() {
+  const sources = (catalog && catalog.sources) || {};
+  odooByName = null;
+  employeesByEmail = null;
+  if (catalog && catalog.ok && sources.odoo_projects) {
+    odooByName = new Map();
+    for (const p of catalog.odoo_projects || []) odooByName.set(p.name, p.active);
+  }
+  if (catalog && catalog.ok && sources.odoo_employees) {
+    employeesByEmail = new Map();
+    for (const e of catalog.odoo_employees || [])
+      if (e.email) employeesByEmail.set(e.email.trim().toLowerCase(), e);
+  }
+  fillDatalist("dlOdooProjects", (catalog && catalog.odoo_projects || []).map(p => p.name));
+  fillDatalist("dlOdooEmails", (catalog && catalog.odoo_employees || []).map(e => e.email).filter(Boolean));
+  fillDatalist("dlDepartments", (catalog && catalog.departments) || []);
+}
+function renderCatalogState() {
+  if (!catalog) return;
+  const errors = catalog.errors || [];
+  if (!catalog.ok) {
+    show("catalogState", "listas indisponíveis — " + (errors.join(" · ") || "erro desconhecido"), "warn-text");
+    return;
+  }
+  const hora = new Date(catalog.updated_utc).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  let text = `${(catalog.jira_projects || []).length} projetos do Jira · `
+    + `${(catalog.odoo_projects || []).length} do Odoo · atualizado às ${hora}`;
+  if (errors.length) text += " · ⚠ " + errors.join(" · ");
+  show("catalogState", text, errors.length ? "warn-text" : "muted");
+}
+async function loadCatalog(refresh) {
+  catalogRequested = true;
+  const btn = document.getElementById("btnCatalog");
+  btn.disabled = true;
+  show("catalogState", "carregando as listas do Jira e do Odoo…", "muted");
+  try {
+    const res = await fetch("/api/catalog" + (refresh ? "?refresh=1" : ""));
+    if (res.status === 401) { location.reload(); return; }
+    catalog = await res.json();
+  } catch (e) {
+    show("catalogState", "não foi possível carregar as listas do Jira e do Odoo", "err-text");
+    return;
+  } finally {
+    btn.disabled = false;
+  }
+  indexCatalog();
+  mergeCatalog();
+  renderCatalogState();
+  renderProjRows();
+  refreshUserStatuses();
+}
+
+/* situação de um nome de projeto no Odoo */
+function odooStatus(name) {
+  name = String(name || "").trim();
+  if (!name) return { text: "informe o destino", cls: "warn-text" };
+  if (!odooByName) return { text: "— lista do Odoo não carregada", cls: "muted" };
+  if (odooByName.has(name))
+    return odooByName.get(name) ? { text: "✓ existe no Odoo", cls: "ok-text" }
+                                : { text: "✓ existe no Odoo (arquivado)", cls: "ok-text" };
+  return { text: "✕ não existe no Odoo", cls: "err-text" };
+}
+function routedValues(r) {
+  const mode = r.mode;
+  const base = mode === "componente" ? r.components : ((catalog && catalog.departments) || []);
+  const seen = new Set();
+  const out = [];
+  for (const v of [...base, ...Object.values(r.exc[mode]).map(e => e.value), ...r.extra[mode]]) {
+    const text = String(v || "").trim();
+    if (text && !seen.has(text.toLowerCase())) { seen.add(text.toLowerCase()); out.push(text); }
+  }
+  return out;
+}
+function autoTarget(r, value) {
+  return modeRules(r.mode).concat ? `${r.name} | ${value}` : "";
+}
+function routedTarget(r, value) {
+  const ex = r.exc[r.mode][value.toLowerCase()];
+  return (ex && ex.odoo.trim()) || autoTarget(r, value);
+}
+function rowTargets(r) {
+  // nomes de projeto Odoo que a linha usa (para "faltando no Odoo")
+  if (r.mode === "projeto") return r.dest.trim() ? [r.dest.trim()] : [];
+  const names = routedValues(r).map(v => routedTarget(r, v)).filter(Boolean);
+  if (modeRules(r.mode).empty === "projeto" && r.dest.trim()) names.push(r.dest.trim());
+  return names;
+}
+function missingTargets() {
+  if (!mapModel || !odooByName) return [];
+  const names = new Set();
+  for (const r of Object.values(mapModel.rows))
+    if (r.sync) for (const name of rowTargets(r)) if (!odooByName.has(name)) names.add(name);
+  return [...names].sort((a, b) => a.localeCompare(b, "pt-BR"));
+}
+const NOT_SYNCED = { text: "não sincroniza", cls: "muted" };
+function routedSummary(r) {
+  const noun = valueNoun(r.mode);
+  const values = routedValues(r);
+  const targets = values.map(v => routedTarget(r, v));
+  const missing = odooByName ? targets.filter(t => t && !odooByName.has(t)).length : 0;
+  const noRule = targets.filter(t => !t).length;
+  const label = `${r.open ? "▾" : "▸"} ${values.length} ${values.length === 1 ? "valor" : "valores"}`
+    + (odooByName ? ` · ${missing} faltando no Odoo` : "");
+  let status;
+  if (!odooByName) status = { text: "— lista do Odoo não carregada", cls: "muted" };
+  else if (missing) status = { text: `✕ ${missing} destino(s) não existem no Odoo`, cls: "err-text" };
+  else if (noRule) status = { text: `${noRule} valor(es) sem destino`, cls: "warn-text" };
+  else if (!values.length) status = { text: `nenhum ${noun} conhecido no Jira`, cls: "muted" };
+  else status = { text: "✓ todos os destinos existem", cls: "ok-text" };
+  // para onde vão as issues sem componente/departamento
+  let fallback;
+  if (modeRules(r.mode).empty !== "projeto")
+    fallback = { text: `issue sem ${noun}: vira erro`, cls: "muted" };
+  else if (!r.dest.trim())
+    fallback = { text: `sem projeto padrão: issue sem ${noun} é pulada`, cls: "warn-text" };
+  else {
+    const st = odooStatus(r.dest);
+    fallback = { text: "padrão: " + st.text, cls: st.cls };
+  }
+  return { label, status, fallback };
+}
+
+/* tabela de projetos */
+function renderProjRows() {
+  const body = document.querySelector("#projTable tbody");
+  body.replaceChildren();
+  if (!mapModel) return;
+  const filter = document.getElementById("mapFilter").value.trim().toLowerCase();
+  const onlySync = document.getElementById("mapOnlySync").checked;
+  const rows = Object.values(mapModel.rows).filter(r =>
+    (!onlySync || r.sync) &&
+    (!filter || r.name.toLowerCase().includes(filter) || r.key.toLowerCase().includes(filter)));
+  const groups = new Map();
+  for (const r of rows) {
+    const prefix = PREFIX_ORDER.includes(r.prefix) ? r.prefix : "";
+    if (!groups.has(prefix)) groups.set(prefix, []);
+    groups.get(prefix).push(r);
+  }
+  if (!rows.length) {
+    const td = el("td", { colSpan: 5, className: "muted" },
+      mapModel && Object.keys(mapModel.rows).length ? "nenhum projeto com esse filtro"
+                                                    : "nenhum projeto — atualize as listas ou adicione pela key");
+    const tr = el("tr");
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+  for (const prefix of PREFIX_ORDER) {
+    const group = groups.get(prefix);
+    if (!group) continue;
+    group.sort((a, b) => a.name.localeCompare(b.name, "pt-BR") || a.key.localeCompare(b.key));
+    const modes = prefix ? group[0].allowed.map(m => MODE_LABELS[m]).join(" ou ") : "";
+    const header = prefix ? `${prefix} — modo pela regra da empresa: ${modes}`
+                          : "Sem categoria conhecida (ou fora da lista do Jira)";
+    const tr = el("tr", { className: "grp" });
+    tr.appendChild(el("td", { colSpan: 5 }, header));
+    body.appendChild(tr);
+    for (const r of group) for (const row of projRowEls(r)) body.appendChild(row);
+  }
+  renderMissing();
+}
+function projRowEls(r) {
+  const tr = el("tr", { className: r.sync ? "" : "off" });
+  const routed = r.mode !== "projeto";
+
+  const sync = el("input", { type: "checkbox", checked: r.sync, title: "incluir este projeto no de-para" });
+  sync.addEventListener("change", () => {
+    r.sync = sync.checked; r.configured = true; touch(); renderProjRows();
+  });
+  tr.appendChild(cell(sync));
+
+  const meta = el("div");
+  meta.appendChild(el("span", { className: "key" }, r.key));
+  if (r.prefix) meta.appendChild(el("span", { className: "tag", title: r.category }, r.prefix));
+  if (!r.fromCatalog && catalog && catalog.sources && catalog.sources.jira_projects)
+    meta.appendChild(el("span", { className: "muted" }, "não veio da lista do Jira "));
+  if (!r.fromCatalog) {
+    const del = el("button", { className: "link", title: "tirar esta linha do de-para" }, "remover");
+    del.addEventListener("click", () => { delete mapModel.rows[r.key]; touch(); renderProjRows(); });
+    meta.appendChild(del);
+  }
+  tr.appendChild(cell(el("div", { className: "pname" }, r.name), meta));
+
+  const select = el("select", { disabled: !r.sync, title: "como as horas deste projeto chegam ao Odoo" });
+  for (const mode of ALL_MODES) {
+    const allowed = r.allowed.includes(mode);
+    select.appendChild(el("option", { value: mode, selected: r.mode === mode },
+      MODE_LABELS[mode] + (allowed ? "" : " (fora da regra)")));
+  }
+  select.addEventListener("change", () => {
+    r.mode = select.value; r.configured = true; touch(); renderProjRows();
+  });
+  tr.appendChild(cell(select));
+
+  const status = el("span", { className: "st" });
+  const alert = r.allowed.includes(r.mode) ? null
+    : el("span", { className: "st warn-text" }, "⚠ modo fora da regra da empresa (TI-04-016)");
+  const out = [tr];
+  let fallbackStatus = null;
+  if (!routed) {
+    const input = el("input", { type: "text", value: r.dest, disabled: !r.sync,
+                                placeholder: "nome exato do projeto no Odoo" });
+    input.setAttribute("list", "dlOdooProjects");
+    const update = () => setStatus(status, r.sync ? odooStatus(r.dest) : NOT_SYNCED);
+    input.addEventListener("input", () => { r.dest = input.value; r.configured = true; update(); touch(); });
+    update();
+    tr.appendChild(cell(input));
+  } else {
+    const rules = modeRules(r.mode);
+    const noun = valueNoun(r.mode);
+    const pattern = rules.concat ? `${r.name} | ‹${noun}›`
+                                 : "só as exceções (montagem automática desligada)";
+    const toggle = el("button", { className: "link", title: "mostrar os valores e as exceções" });
+    fallbackStatus = el("span", { className: "st" });
+    const refreshSummary = () => {
+      const summary = routedSummary(r);
+      toggle.textContent = summary.label;
+      setStatus(status, r.sync ? summary.status : NOT_SYNCED);
+      setStatus(fallbackStatus, r.sync ? summary.fallback : { text: "", cls: "" });
+    };
+    toggle.addEventListener("click", () => { r.open = !r.open; renderProjRows(); });
+    const kids = [el("div", { className: "pattern" }, pattern)];
+    if (rules.empty === "projeto") {
+      // o projeto padrão fica à vista: é para onde vão as issues sem valor
+      const input = el("input", { type: "text", value: r.dest, disabled: !r.sync,
+                                  placeholder: `padrão para issue sem ${noun}`,
+                                  title: `projeto do Odoo que recebe as horas das issues sem ${noun}` });
+      input.setAttribute("list", "dlOdooProjects");
+      input.addEventListener("input", () => {
+        r.dest = input.value; r.configured = true; refreshSummary(); touch();
+      });
+      kids.push(input);
+    }
+    kids.push(toggle);
+    refreshSummary();
+    tr.appendChild(cell(...kids));
+    if (r.open) out.push(...subRowEls(r, refreshSummary));
+  }
+  tr.appendChild(cell(status, fallbackStatus, alert));
+  return out;
+}
+function subRowEls(r, refreshSummary) {
+  const mode = r.mode;
+  const rules = modeRules(mode);
+  const noun = valueNoun(mode);
+  const out = [];
+  const sub = () => el("tr", { className: r.sync ? "sub" : "sub off" });
+  for (const value of routedValues(r)) {
+    const tr = sub();
+    const auto = autoTarget(r, value);
+    const ex = r.exc[mode][value.toLowerCase()];
+    // o nome montado aparece por extenso; o campo é só para a exceção
+    const autoName = auto ? el("div", { className: "pattern" }, auto) : null;
+    const input = el("input", { type: "text", value: ex ? ex.odoo : "", disabled: !r.sync,
+      placeholder: auto ? "exceção: outro projeto do Odoo"
+                        : "projeto no Odoo (obrigatório sem a montagem automática)" });
+    input.setAttribute("list", "dlOdooProjects");
+    const status = el("span", { className: "st" });
+    const update = () => {
+      const target = input.value.trim() || auto;
+      if (autoName) autoName.style.textDecoration = input.value.trim() ? "line-through" : "none";
+      setStatus(status, target ? odooStatus(target)
+                               : { text: "sem destino — vira aviso e é pulado", cls: "warn-text" });
+    };
+    input.addEventListener("input", () => {
+      if (input.value.trim()) {
+        r.exc[mode][value.toLowerCase()] = { value, odoo: input.value };
+      } else {
+        delete r.exc[mode][value.toLowerCase()];
+        // mantém o valor visível mesmo sem exceção
+        if (!r.extra[mode].some(v => v.toLowerCase() === value.toLowerCase())) r.extra[mode].push(value);
+      }
+      update(); refreshSummary(); touch();
+    });
+    update();
+    tr.append(el("td"), cell("↳ " + value), el("td"), cell(autoName, input), cell(status));
+    out.push(tr);
+  }
+
+  const empty = sub();
+  empty.append(el("td"), cell(`↳ (issue sem ${noun})`), el("td"));
+  if (rules.empty === "projeto") {
+    // o campo do projeto padrão fica na linha do projeto, acima
+    empty.append(el("td", { colSpan: 2, className: "muted" },
+      "vai para o projeto padrão da linha do projeto (sem ele, é pulada com aviso)"));
+  } else {
+    empty.append(el("td", { colSpan: 2, className: "warn-text" },
+      "vira erro até ser preenchido no Jira"));
+  }
+  out.push(empty);
+
+  const add = sub();
+  const addInput = el("input", { type: "text", disabled: !r.sync,
+                                 placeholder: `outro ${noun} (valor exato no Jira)` });
+  if (mode === "departamento") addInput.setAttribute("list", "dlDepartments");
+  const addBtn = el("button", { className: "mini", disabled: !r.sync }, "+ outro valor");
+  const addValue = () => {
+    const value = addInput.value.trim();
+    if (!value) return;
+    if (!routedValues(r).some(v => v.toLowerCase() === value.toLowerCase())) r.extra[mode].push(value);
+    touch(); renderProjRows();
+  };
+  addBtn.addEventListener("click", addValue);
+  addInput.addEventListener("keydown", e => { if (e.key === "Enter") addValue(); });
+  add.append(el("td"), cell(addInput), cell(addBtn), el("td"), el("td"));
+  out.push(add);
+  return out;
+}
+
+/* faixa "faltando no Odoo" */
+function renderMissing() {
+  const names = missingTargets();
+  document.getElementById("mapMissing").classList.toggle("hidden", !names.length);
+  if (!names.length) return;
+  document.getElementById("mapMissingText").textContent =
+    `⚠ ${names.length} ${names.length === 1 ? "projeto de destino não existe" : "projetos de destino não existem"} no Odoo`;
+  document.getElementById("btnMissingCreate").classList.toggle("hidden", !(me && me.admin));
+  const list = document.getElementById("mapMissingList");
+  list.replaceChildren();
+  for (const name of names) {
+    const box = el("input", { type: "checkbox", checked: !missingUnchecked.has(name) });
+    box.addEventListener("change", () => {
+      if (box.checked) missingUnchecked.delete(name); else missingUnchecked.add(name);
+    });
+    const label = el("label");
+    label.append(box, document.createTextNode(" " + name));
+    list.appendChild(label);
+  }
+}
+async function createMissing() {
+  let names = missingTargets().filter(n => !missingUnchecked.has(n));
+  if (!names.length) { show("mapMissingMsg", "marque ao menos um projeto na lista", "warn-text"); return; }
+  let note = "";
+  if (names.length > 50) { names = names.slice(0, 50); note = "\n\n(no máximo 50 por vez)"; }
+  if (!confirm(`Criar ${names.length} projeto(s) no Odoo, com planilha de horas habilitada?\n\n`
+               + names.join("\n") + note)) return;
+  show("mapMissingMsg", "criando no Odoo…");
+  const res = await fetch("/api/odoo-projects", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ names }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok && data.ok) {
+    show("mapMissingMsg", `criados: ${data.created.length} · já existiam: ${data.existing.length}`, "ok-text");
+    await loadCatalog(true);
+  } else {
+    show("mapMissingMsg", data.error || "não foi possível criar", "err-text");
+  }
+}
+
+/* aplicar regra da empresa: só corrige modos fora da regra ou linhas
+   nunca configuradas; destinos e modos válidos ficam como estão */
+function applyCompanyRule() {
+  if (!mapModel) return;
+  let changed = 0;
+  for (const r of Object.values(mapModel.rows)) {
+    if ((!r.allowed.includes(r.mode) || !r.configured) && r.mode !== r.suggested) {
+      r.mode = r.suggested;
+      changed += 1;
+    }
+  }
+  if (changed) touch();
+  renderProjRows();
+  show("mapMsg", changed ? `regra aplicada: ${changed} linha(s) com o modo ajustado — revise e salve`
+                         : "nada a ajustar: todas as linhas já seguem a regra", changed ? "warn-text" : "ok-text");
+}
+function addProjectByKey() {
+  const key = document.getElementById("addKey").value.trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]*$/.test(key)) { show("addKeyMsg", "informe uma key válida (ex.: CDV)", "err-text"); return; }
+  if (!mapModel) return;
+  const r = mapModel.rows[key] || (mapModel.rows[key] = newMapRow(key));
+  Object.assign(r, { sync: true, configured: true });
+  document.getElementById("addKey").value = "";
+  show("addKeyMsg", `${key} adicionado — preencha o destino`, "ok-text");
+  touch();
+  renderProjRows();
+}
+
+/* pessoas */
+function userRow(jira = "", odoo = "", nome = "") {
+  const tr = el("tr");
+  const status = el("span", { className: "st" });
+  const inputs = [jira, odoo, nome].map(value => el("input", { type: "text", value }));
+  inputs[1].setAttribute("list", "dlOdooEmails");
+  const update = () => {
+    const email = inputs[1].value.trim().toLowerCase();
+    if (!employeesByEmail || !email) { setStatus(status, { text: "" }); return; }
+    const employee = employeesByEmail.get(email);
+    setStatus(status, !employee ? { text: "✕ não encontrado no Odoo", cls: "err-text" }
+      : employee.active ? { text: "✓ " + employee.name, cls: "ok-text" }
+      : { text: "✕ " + employee.name + " (arquivado)", cls: "err-text" });
+  };
+  tr._update = update;
+  for (const input of inputs) {
+    input.addEventListener("input", () => { update(); setDirty(true); });
+    tr.appendChild(cell(input));
+  }
+  tr.appendChild(cell(status));
+  const del = el("button", { className: "del", title: "remover" }, "✕");
+  del.onclick = () => { tr.remove(); setDirty(true); };
+  tr.appendChild(cell(del));
+  update();
+  return tr;
+}
+function addUserRow() { document.querySelector("#userTable tbody").appendChild(userRow()); }
+function refreshUserStatuses() {
+  for (const tr of document.querySelectorAll("#userTable tbody tr")) if (tr._update) tr._update();
+}
+
+/* salvar */
 function collectMapping() {
-  const projects = [...document.querySelectorAll("#projTable tbody tr")].map(tr => {
-    const [odoo, jira] = [...tr.querySelectorAll("input")].map(i => i.value.trim());
-    return { odoo, jira: jira.split(",").map(s => s.trim()).filter(Boolean) };
-  }).filter(r => r.odoo || r.jira.length);
+  const rows = Object.values(mapModel.rows).filter(r => r.sync);
+  const byDest = new Map();
+  for (const r of rows) {
+    const dest = r.dest.trim();
+    if (!dest) continue;
+    if (!byDest.has(dest)) byDest.set(dest, []);
+    byDest.get(dest).push(r.key);
+  }
+  const projects = [...byDest].map(([odoo, jira]) => ({ odoo, jira }));
+  const routing = mode => {
+    const routed = rows.filter(r => r.mode === mode);
+    const map = [];
+    for (const r of routed)
+      for (const ex of Object.values(r.exc[mode]))
+        if (ex.odoo.trim()) map.push({ [mode]: ex.value, odoo: ex.odoo.trim(), projeto: r.key });
+    const rules = modeRules(mode);
+    return { projects: routed.map(r => r.key).sort(), concat: rules.concat, empty: rules.empty, map };
+  };
   const users = [...document.querySelectorAll("#userTable tbody tr")].map(tr => {
     const [jira, odoo, nome] = [...tr.querySelectorAll("input")].map(i => i.value.trim());
     return { jira, odoo, nome };
   }).filter(r => r.jira || r.odoo);
-  const deptMap = [...document.querySelectorAll("#deptTable tbody tr")].map(tr => {
-    const [departamento, odoo] = [...tr.querySelectorAll("input")].map(i => i.value.trim());
-    return { departamento, odoo };
-  }).filter(r => r.departamento || r.odoo);
-  const deptField = document.getElementById("deptField").value.trim();
-  const deptProjects = document.getElementById("deptProjects").value
-    .split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
-  const deptConcat = document.getElementById("deptConcat").checked;
-  const department_routing = (deptField || deptProjects.length || deptMap.length || deptConcat)
-    ? { field: deptField, projects: deptProjects, map: deptMap, concat: deptConcat }
-    : {};
   return {
-    restrict_to_mapped_projects: document.getElementById("restrict").checked,
-    projects, users, department_routing,
+    restrict_to_mapped_projects: mapModel.restrict,
+    projects, users,
+    department_routing: Object.assign({ field: mapModel.dept.field.trim() }, routing("departamento")),
+    component_routing: routing("componente"),
   };
 }
 async function saveMapping() {
+  if (!mapModel) return;
+  const semDestino = Object.values(mapModel.rows)
+    .filter(r => r.sync && r.mode === "projeto" && !r.dest.trim()).map(r => `${r.name} (${r.key})`);
+  if (semDestino.length) {
+    show("mapMsg", "informe o projeto do Odoo de: " + semDestino.join(", "), "err-text");
+    return;
+  }
   const res = await fetch("/api/mapping", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(collectMapping()),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.ok && data.ok) show("mapMsg", "salvo ✓", "ok-text");
+  if (res.ok && data.ok) { setDirty(false); show("mapMsg", "salvo ✓", "ok-text"); }
   else show("mapMsg", (data.errors || [data.error || "erro"]).join(" · "), "err-text");
 }
+
+document.getElementById("btnCatalog").addEventListener("click", () => loadCatalog(true));
+document.getElementById("btnApplyRule").addEventListener("click", applyCompanyRule);
+document.getElementById("mapFilter").addEventListener("input", renderProjRows);
+document.getElementById("mapOnlySync").addEventListener("change", renderProjRows);
+document.getElementById("btnAddKey").addEventListener("click", addProjectByKey);
+document.getElementById("addKey").addEventListener("keydown", e => { if (e.key === "Enter") addProjectByKey(); });
+document.getElementById("btnMissingList").addEventListener("click", () =>
+  document.getElementById("mapMissingList").classList.toggle("hidden"));
+document.getElementById("btnMissingCreate").addEventListener("click", createMissing);
+document.getElementById("restrict").addEventListener("change", e => {
+  if (mapModel) { mapModel.restrict = e.target.checked; setDirty(true); }
+});
+document.getElementById("deptField").addEventListener("input", e => {
+  if (mapModel) { mapModel.dept.field = e.target.value; setDirty(true); }
+});
+for (const [id, mode, prop] of [["deptConcat", "dept", "concat"], ["compConcat", "comp", "concat"],
+                                ["deptEmpty", "dept", "empty"], ["compEmpty", "comp", "empty"]]) {
+  document.getElementById(id).addEventListener("change", e => {
+    if (!mapModel) return;
+    mapModel[mode][prop] = prop === "concat" ? e.target.checked : e.target.value;
+    touch();
+    renderProjRows();
+  });
+}
+window.addEventListener("beforeunload", e => {
+  if (mapDirty) { e.preventDefault(); e.returnValue = ""; }
+});
 
 /* ---------- sincronizar ---------- */
 async function runSync(dryRun) {

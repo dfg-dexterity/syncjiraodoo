@@ -80,6 +80,9 @@ class FakeJira:
         deleted: list[int] = (),
         fields: dict[str, str] | None = None,
         statuses: dict[str, bool] | None = None,
+        projects: list[dict] | None = None,
+        components: dict[str, list[str]] | None = None,
+        options: dict[str, list[str]] | None = None,
     ):
         self.worklogs = {str(w["id"]): w for w in worklogs}
         self.issues = issues
@@ -88,6 +91,22 @@ class FakeJira:
         self.fields = fields or {}
         # key da issue -> True se concluída no Jira; ausente = issue não existe
         self.statuses = statuses or {}
+        # catálogo da tela de de-para: [{"key", "name", "category"}],
+        # {KEY: [componentes]} e {id do campo: [opções]}
+        self.projects = list(projects or [])
+        self.components = components or {}
+        self.options = options or {}
+        self.option_calls: list[tuple[str, str]] = []
+
+    def list_projects(self):
+        return [dict(p) for p in self.projects]
+
+    def project_components(self, key):
+        return list(self.components.get(key, []))
+
+    def field_options(self, field_id, project_key):
+        self.option_calls.append((field_id, project_key))
+        return list(self.options.get(field_id, []))
 
     def get_issue_status(self, key):
         if key not in self.statuses:

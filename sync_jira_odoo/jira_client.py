@@ -155,3 +155,83 @@ class JiraClient:
             start += len(values)
             if not values or start >= int(page.get("total", 0)):
                 return worklogs
+
+    # ------------------------------------------------ catálogo (tela de-para)
+    # Usadas só para montar as listas da tela; quem chama trata as falhas,
+    # mas cada método já devolve lista vazia quando o recurso não existe.
+
+    def list_projects(self) -> list[dict]:
+        """Todos os projetos visíveis: [{"key", "name", "category"}]
+        (GET /rest/api/3/project/search, paginado)."""
+        projects: list[dict] = []
+        start = 0
+        while True:
+            page = self._request(
+                "GET",
+                "/rest/api/3/project/search",
+                params={"startAt": start, "maxResults": 50},
+            ) or {}
+            values = page.get("values") or []
+            for value in values:
+                category = value.get("projectCategory") or {}
+                projects.append({
+                    "key": str(value.get("key", "")),
+                    "name": str(value.get("name", "")),
+                    "category": str(category.get("name", "") if isinstance(category, dict) else ""),
+                })
+            start += len(values)
+            if not values or page.get("isLast", True):
+                return projects
+
+    def project_components(self, key: str) -> list[str]:
+        """Nomes dos componentes de um projeto; [] se o projeto não existe."""
+        try:
+            data = self._request(
+                "GET", f"/rest/api/3/project/{urllib.parse.quote(key)}/components"
+            )
+        except JiraError as exc:
+            if "HTTP 404" in str(exc):
+                return []
+            raise
+        return [
+            str(item.get("name", "")).strip()
+            for item in data or []
+            if isinstance(item, dict) and str(item.get("name", "")).strip()
+        ]
+
+    def field_options(self, field_id: str, project_key: str) -> list[str]:
+        """Opções de um campo de seleção (ex.: "Departamento Dexterity") pelos
+        metadados de criação de issue do projeto (createmeta). Usa o primeiro
+        tipo de issue que não é subtarefa e tem o campo; [] se nada."""
+        if not field_id or not project_key:
+            return []
+        base = f"/rest/api/3/issue/createmeta/{urllib.parse.quote(project_key)}/issuetypes"
+        try:
+            meta = self._request("GET", base) or {}
+        except JiraError as exc:
+            if "HTTP 404" in str(exc):
+                return []
+            raise
+        types = meta.get("issueTypes") or meta.get("values") or []
+        for issue_type in types:
+            if issue_type.get("subtask") or not issue_type.get("id"):
+                continue
+            try:
+                detail = self._request(
+                    "GET", f"{base}/{issue_type['id']}", params={"maxResults": 200}
+                ) or {}
+            except JiraError as exc:
+                if "HTTP 404" in str(exc):
+                    continue
+                raise
+            for field in detail.get("fields") or detail.get("values") or []:
+                if field.get("fieldId") != field_id:
+                    continue
+                options = [
+                    str(option.get("value", "")).strip()
+                    for option in field.get("allowedValues") or []
+                    if isinstance(option, dict) and str(option.get("value", "")).strip()
+                ]
+                if options:
+                    return options
+        return []
