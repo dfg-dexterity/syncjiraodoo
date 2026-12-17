@@ -532,14 +532,20 @@ class SyncEngine:
             if rule.mode == "departamento":
                 expected["error"] = f"campo '{self.cfg.department_field}' vazio na issue"
             else:
-                expected["error"] = "issue sem componente no Jira"
+                expected["error"] = (
+                    "issue sem componente no Jira e sem centro de custo padrão no de-para"
+                )
         elif dest.kind == "multiplo":
             expected["error"] = (
                 f"issue com mais de um componente ({', '.join(dest.values)})"
             )
-        else:  # sem_regra
+        elif rule.mode == "departamento":  # sem_regra
             expected["error"] = (
-                f"{rule.mode} '{dest.values[0]}' sem projeto Odoo no de-para"
+                f"departamento '{dest.values[0]}' sem projeto Odoo no de-para"
+            )
+        else:
+            expected["error"] = (
+                f"componente '{dest.values[0]}' sem centro de custo no de-para"
             )
         return expected
 
@@ -557,9 +563,10 @@ class SyncEngine:
         result: SyncResult,
         dry_run: bool,
     ) -> int | None:
-        """Nos projetos roteados, o projeto Odoo vem do valor da issue
-        (departamento ou componente), nunca da key. Nada é criado
-        automaticamente: o projeto Odoo precisa existir."""
+        """Nos projetos roteados, o projeto Odoo ("Projeto | Centro de custo")
+        vem do valor da issue: o departamento, ou o centro de custo que o
+        de-para dá ao componente. Nada é criado automaticamente: o projeto
+        Odoo precisa existir."""
         dest = self._routed_destination(rule, issue)
         if dest is None:
             return None  # aviso único já emitido no início da execução
@@ -599,7 +606,8 @@ class SyncEngine:
                 self._issue_error(
                     issue_key,
                     f"ERRO {issue_key}: a issue não tem componente no Jira — "
-                    f"preencha o componente. {retry}",
+                    "preencha o componente na issue ou defina no de-para o centro "
+                    f"de custo das issues sem componente de {key}. {retry}",
                     result,
                 )
             return None
@@ -614,7 +622,9 @@ class SyncEngine:
             )
             return None
 
-        value = dest.values[0]
+        # com destino decidido, a issue pode não ter valor: é a linha
+        # "sem componente" do de-para
+        value = dest.values[0] if dest.values else ""
         if dest.kind == "sem_regra":
             if dept:
                 if value.lower() not in self._warned_departments:
@@ -628,7 +638,7 @@ class SyncEngine:
                 if warned not in self._warned_values:
                     self._warned_values.add(warned)
                     result.warn(
-                        f"componente '{value}' ({key}) sem projeto Odoo no de-para "
+                        f"componente '{value}' ({key}) sem centro de custo no de-para "
                         "— worklogs pulados"
                     )
             return None
@@ -646,8 +656,9 @@ class SyncEngine:
                     "não existe no Odoo (nem arquivado); worklogs serão pulados"
                 )
             else:
+                origin = f"componente '{value}'" if value else "issue sem componente"
                 result.warn(
-                    f"componente '{value}' aponta para o projeto '{odoo_name}', mas ele "
+                    f"{origin} ({key}) aponta para o projeto '{odoo_name}', mas ele "
                     "não existe no Odoo (nem arquivado); worklogs serão pulados"
                 )
         self._project_cache[cache_key] = project_id

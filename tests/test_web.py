@@ -440,6 +440,49 @@ class CatalogEndpointsTest(WebTest):
         status, state = self._request("/api/state")
         self.assertEqual(state["mapping"]["component_routing"], routing)
 
+    def test_mapping_roundtrip_with_cost_centers(self):
+        # formato gravado pela tela: (projeto, componente) → centro de custo;
+        # componente "" é a issue sem componente
+        routing = {"projects": ["DU", "JI"], "concat": False, "empty": "erro", "map": [
+            {"projeto": "JI", "componente": "Dexterity Hub", "centro_custo": "TI - Tecnologia"},
+            {"projeto": "JI", "componente": "", "centro_custo": "R&D - Inovação & Melhoria"},
+            {"projeto": "DU", "componente": "", "odoo": "Dexterity University"},
+        ]}
+        body = {"projects": [], "users": [], "component_routing": routing}
+        status, data = self._request("/api/mapping", body)
+        self.assertTrue(data["ok"])
+        saved = Mapping.load(self.mapping_path)
+        self.assertEqual(saved.component_routing, routing)
+        self.assertEqual(saved.component_cost_centers(), {
+            "JI": {"dexterity hub": "TI - Tecnologia", "": "R&D - Inovação & Melhoria"},
+        })
+        status, state = self._request("/api/state")
+        self.assertEqual(state["mapping"]["component_routing"], routing)
+
+    def test_mapping_rejects_cost_center_without_project(self):
+        body = {"projects": [], "users": [], "component_routing": {
+            "projects": ["JI"],
+            "map": [{"componente": "Dexterity Hub", "centro_custo": "TI - Tecnologia"}]}}
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request("/api/mapping", body)
+        self.assertEqual(ctx.exception.code, 400)
+        errors = json.loads(ctx.exception.read())["errors"]
+        self.assertTrue(any("centro de custo vale por projeto" in e for e in errors), errors)
+
+    def test_page_shows_the_company_rule(self):
+        from sync_jira_odoo.web import INDEX_HTML
+        for text in (
+            "sempre projeto por projeto",
+            "Projeto + Componente",
+            "Projeto + Departamento Dexterity",
+            "Projeto | Centro de custo",
+            "o modo é definido pela categoria",
+        ):
+            self.assertIn(text, INDEX_HTML, text)
+        # a regra antiga ("a categoria só sugere" e montar Projeto | Componente) saiu
+        self.assertNotIn("sugere o modo", INDEX_HTML)
+        self.assertNotIn('id="compConcat"', INDEX_HTML)
+
     def test_mapping_rejects_invalid_component_routing(self):
         body = {"projects": [], "users": [],
                 "component_routing": {"projects": ["JI"], "empty": "talvez", "map": []}}
@@ -458,8 +501,11 @@ class CatalogEndpointsTest(WebTest):
         self.assertEqual(data["errors"], [])
         by_key = {p["key"]: p for p in data["jira_projects"]}
         self.assertEqual(by_key["JI"]["prefix"], "IMI")
-        self.assertEqual(by_key["JI"]["allowed_modes"], ["projeto", "componente"])
+        # regra da empresa: a categoria fixa um único modo
+        self.assertEqual(by_key["JI"]["allowed_modes"], ["componente"])
         self.assertEqual(by_key["JI"]["suggested_mode"], "componente")
+        self.assertEqual(by_key["TAD"]["allowed_modes"], ["departamento"])
+        self.assertEqual(by_key["CDV"]["allowed_modes"], ["projeto"])
         self.assertEqual(by_key["JI"]["components"], ["Dexterity Controlling", "Dexterity Hub"])
         self.assertEqual(by_key["CDV"]["prefix"], "ARQ")
         self.assertEqual(by_key["TAD"]["suggested_mode"], "departamento")

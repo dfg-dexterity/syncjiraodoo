@@ -233,3 +233,27 @@ class ComponentClosingTest(unittest.TestCase):
         record = closing.run("dia", date(2026, 6, 8))
         self.assertEqual(record["counts"], {"sem_destino": 1})
         self.assertIn("sem componente", record["items"][0]["detalhe"])
+
+    def test_cost_center_is_the_expected_project(self):
+        # regra da empresa: (projeto, componente) → "Projeto | Centro de custo"
+        closing = self.build(
+            {"901": ["Dexterity Hub"], "902": []},
+            [line(100, "1", 1.0, project=70), line(101, "2", 1.0, project=73)],
+            component_concat=False, component_empty="erro",
+            component_cost_centers={"JI": {"dexterity hub": "TI - Tecnologia",
+                                           "": "R&D - Inovação & Melhoria"}},
+        )
+        record = closing.run("dia", date(2026, 6, 8))
+        self.assertEqual(record["counts"], {"divergente": 2})
+        expected = {item["issue"]: item["projeto_esperado"] for item in record["items"]}
+        self.assertEqual(expected, {
+            "JI-1": "IMI | Desenvolvimentos Claude | TI - Tecnologia",
+            "JI-2": "IMI | Desenvolvimentos Claude | R&D - Inovação & Melhoria",
+        })
+
+    def test_component_without_cost_center_is_sem_destino(self):
+        closing = self.build({"901": ["Componente Novo"]}, [],
+                             component_concat=False, component_empty="erro")
+        record = closing.run("dia", date(2026, 6, 8))
+        self.assertEqual(record["counts"], {"sem_destino": 1})
+        self.assertIn("sem centro de custo", record["items"][0]["detalhe"])
