@@ -34,12 +34,6 @@
       ]
     },
     {
-      "odoo": "POP - Processos Dexterity",
-      "jira": [
-        "PPD"
-      ]
-    },
-    {
       "odoo": "Rotinas e Procedimentos ADM",
       "jira": [
         "RDF"
@@ -71,12 +65,6 @@
       ]
     },
     {
-      "odoo": "DXT - Best Practices",
-      "jira": [
-        "BPRACT"
-      ]
-    },
-    {
       "odoo": "Copel - GreenField",
       "jira": [
         "COP"
@@ -89,12 +77,6 @@
       ]
     },
     {
-      "odoo": "Desenvolvimentos Dexterity",
-      "jira": [
-        "DD"
-      ]
-    },
-    {
       "odoo": "Dexterity - Melhoria Centro de Custo Seguros",
       "jira": [
         "DMCDCS"
@@ -104,12 +86,6 @@
       "odoo": "Dexterity - NDF Ebanx",
       "jira": [
         "DNE"
-      ]
-    },
-    {
-      "odoo": "Dexterity University",
-      "jira": [
-        "DU"
       ]
     },
     {
@@ -186,8 +162,29 @@
       "OJ",
       "PPD"
     ],
-    "concat": true,
-    "empty": "projeto",
-    "map": []
+    "concat": false,
+    "empty": "erro",
+    "map": [
+      {
+        "projeto": "BPRACT",
+        "componente": "",
+        "odoo": "DXT - Best Practices"
+      },
+      {
+        "projeto": "DD",
+        "componente": "",
+        "odoo": "Desenvolvimentos Dexterity"
+      },
+      {
+        "projeto": "DU",
+        "componente": "",
+        "odoo": "Dexterity University"
+      },
+      {
+        "projeto": "PPD",
+        "componente": "",
+        "odoo": "POP - Processos Dexterity"
+      }
+    ]
   }
 }

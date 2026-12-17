@@ -21,17 +21,33 @@ Formato do arquivo — versionável, sem segredos:
   sincronizados (a menos que JIRA_PROJECT_KEYS/--projects diga outra coisa).
 - "department_routing" / "component_routing": projetos Jira cujo projeto
   Odoo vem de um valor da issue (campo "Departamento Dexterity" ou o
-  componente), e não da key. Ver routing.py para a regra.
+  componente), e não da key. O destino é sempre "Projeto | Centro de custo"
+  (ver routing.py para a regra).
 
-  "component_routing": {"projects": ["JI", "DD"], "concat": true,
-                        "empty": "projeto",
-                        "map": [{"componente": "Dexterity Hub",
-                                 "odoo": "Jira Insights", "projeto": "JI"}]}
+  ITPR — o departamento da issue já é o centro de custo:
 
-  "empty" (opcional) diz o que fazer com a issue sem valor: "erro" (padrão
-  do departamento) ou "projeto" (padrão do componente: usa o projeto Odoo
-  da linha de "projects" daquela key). "projeto" (opcional) em cada linha de
-  exceção a limita àquele projeto Jira; sem ele, vale para todos.
+  "department_routing": {"field": "Departamento Dexterity",
+                         "projects": ["TAD", "RDF"], "concat": true,
+                         "map": []}
+
+  IMI / IPA — de-para (projeto, componente) → centro de custo; a linha com
+  "componente": "" vale para a issue sem componente:
+
+  "component_routing": {"projects": ["JI", "DU"], "concat": false,
+                        "empty": "erro",
+                        "map": [
+    {"projeto": "JI", "componente": "Dexterity Hub",
+     "centro_custo": "TI - Tecnologia"},
+    {"projeto": "JI", "componente": "", "centro_custo": "R&D - Inovação & Melhoria"},
+    {"projeto": "DU", "componente": "", "odoo": "Dexterity University"}]}
+
+  Em cada linha de "map": "centro_custo" monta o projeto Odoo
+  "<nome do projeto Jira> | <centro de custo>"; "odoo" (exceção) dá o nome
+  exato e vence o centro de custo. "projeto" limita a linha àquele projeto
+  Jira (obrigatório com "centro_custo" e na linha sem componente); sem ele,
+  a exceção vale para todos. "empty" diz o que fazer com a issue sem valor
+  e sem linha própria: "erro" ou "projeto" (usa o projeto Odoo da linha de
+  "projects" daquela key — arquivos antigos).
 """
 
 from __future__ import annotations
@@ -55,8 +71,9 @@ class Mapping:
     #    "map": [{"departamento": "Financeiro", "odoo": "Adm | Financeiro"}]}
     department_routing: dict = field(default_factory=dict)
     # Roteamento por componente da issue (categorias IMI/IPA). Formato:
-    #   {"projects": ["JI"], "concat": true, "empty": "projeto",
-    #    "map": [{"componente": "Dexterity Hub", "odoo": "...", "projeto": "JI"}]}
+    #   {"projects": ["JI"], "concat": false, "empty": "erro",
+    #    "map": [{"projeto": "JI", "componente": "Dexterity Hub",
+    #             "centro_custo": "TI - Tecnologia"}]}
     component_routing: dict = field(default_factory=dict)
 
     @classmethod
@@ -133,19 +150,33 @@ class Mapping:
         return _routing_keys(self.component_routing)
 
     def component_concat(self) -> bool:
-        """Com true, o projeto Odoo é "<nome do projeto Jira> | <componente>"."""
+        """Com true, o projeto Odoo é "<nome do projeto Jira> | <componente>"
+        (regra antiga; a tela nova salva false e usa o centro de custo)."""
         return bool(self.component_routing.get("concat"))
 
     def component_empty(self) -> str:
-        """Issue sem componente: "projeto" (padrão — usa o projeto Odoo
-        padrão da key) ou "erro"."""
+        """Issue sem componente e sem linha própria no de-para: "projeto"
+        (padrão dos arquivos antigos — usa o projeto Odoo da key) ou "erro"."""
         return _empty_policy(self.component_routing, "projeto")
 
     def component_map(self) -> dict[str, str]:
         return _global_map(self.component_routing, "componente")
 
     def component_map_by_project(self) -> dict[str, dict[str, str]]:
-        return _map_by_project(self.component_routing, "componente")
+        """Exceções por projeto; a chave "" é a issue sem componente."""
+        return _map_by_project(self.component_routing, "componente", allow_empty=True)
+
+    def component_cost_centers(self) -> dict[str, dict[str, str]]:
+        """De-para (projeto, componente) → centro de custo:
+        {KEY: {componente minúsculo ("" = sem componente): centro de custo}}."""
+        result: dict[str, dict[str, str]] = {}
+        for row in self.component_routing.get("map", []):
+            key = str(row.get("projeto", "")).strip().upper()
+            center = str(row.get("centro_custo", "")).strip()
+            if key and center:
+                value = str(row.get("componente", "")).strip().lower()
+                result.setdefault(key, {})[value] = center
+        return result
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -198,7 +229,9 @@ class Mapping:
                 errors.append(
                     "roteamento por componente: informe as keys dos projetos Jira"
                 )
-            errors += _validate_routing(routing, "componente", "roteamento por componente")
+            errors += _validate_routing(
+                routing, "componente", "roteamento por componente", cost_centers=True
+            )
 
         for key in sorted(set(self.department_projects()) & set(self.component_projects())):
             errors.append(
@@ -230,21 +263,28 @@ def _global_map(routing: dict, value_key: str) -> dict[str, str]:
     return result
 
 
-def _map_by_project(routing: dict, value_key: str) -> dict[str, dict[str, str]]:
-    """Linhas com "projeto" em {KEY: {valor (minúsculo): projeto Odoo}}."""
+def _map_by_project(
+    routing: dict, value_key: str, allow_empty: bool = False
+) -> dict[str, dict[str, str]]:
+    """Linhas com "projeto" em {KEY: {valor (minúsculo): projeto Odoo}}. Com
+    allow_empty, a linha sem valor entra com a chave "" (issue sem valor)."""
     result: dict[str, dict[str, str]] = {}
     for row in routing.get("map", []):
         key = str(row.get("projeto", "")).strip().upper()
         value = str(row.get(value_key, "")).strip()
         odoo = str(row.get("odoo", "")).strip()
-        if key and value and odoo:
+        if key and odoo and (value or allow_empty):
             result.setdefault(key, {})[value.lower()] = odoo
     return result
 
 
-def _validate_routing(routing: dict, value_key: str, label: str) -> list[str]:
-    """Validações comuns aos roteamentos: linhas de exceção com os dois
-    lados, sem repetição por (projeto, valor), e política "empty" válida."""
+def _validate_routing(
+    routing: dict, value_key: str, label: str, cost_centers: bool = False
+) -> list[str]:
+    """Validações comuns aos roteamentos: linhas com os dois lados, sem
+    repetição por (projeto, valor), e política "empty" válida. Com
+    cost_centers (componente), o destino pode ser um "centro_custo" e a linha
+    sem valor (issue sem componente) é aceita — as duas exigem "projeto"."""
     errors: list[str] = []
     empty = routing.get("empty")
     if empty not in (None, "") and str(empty).strip().lower() not in EMPTY_POLICIES:
@@ -253,12 +293,24 @@ def _validate_routing(routing: dict, value_key: str, label: str) -> list[str]:
     for i, row in enumerate(routing.get("map", []), start=1):
         value = str(row.get(value_key, "")).strip()
         odoo = str(row.get("odoo", "")).strip()
-        if not value or not odoo:
+        center = str(row.get("centro_custo", "")).strip() if cost_centers else ""
+        key = str(row.get("projeto", "")).strip().upper()
+        if not odoo and not center:
+            target = "o centro de custo ou o projeto Odoo" if cost_centers else "os dois lados"
+            errors.append(f"{label}, linha {i}: preencha {target}")
+            continue
+        if not value and not (cost_centers and key):
             errors.append(f"{label}, linha {i}: preencha os dois lados")
             continue
-        key = str(row.get("projeto", "")).strip().upper()
+        if center and not key:
+            errors.append(
+                f"{label}, linha {i}: o centro de custo vale por projeto — "
+                "informe a key do projeto Jira"
+            )
+            continue
         if (key, value.lower()) in seen:
             where = f" (projeto {key})" if key else ""
-            errors.append(f"{label}: '{value}'{where} aparece em mais de uma linha")
+            shown = f"'{value}'" if value else "a issue sem componente"
+            errors.append(f"{label}: {shown}{where} aparece em mais de uma linha")
         seen.add((key, value.lower()))
     return errors

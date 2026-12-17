@@ -1065,6 +1065,18 @@ INDEX_HTML = r"""<!doctype html>
   .maptable .pattern + input[type=text] { margin-top: .25rem; }
   .maptable td input[type=text] + button.link { display: block; margin-top: .3rem; }
   .maptable .st { font-size: .8rem; display: block; }
+  .maptable .modefix {
+    display: inline-block; font-size: .8rem; font-weight: 600; padding: .2rem .55rem;
+    border-radius: 7px; background: var(--surface-2); color: var(--ink); white-space: nowrap;
+  }
+  .maptable .ccpick { display: grid; gap: .25rem; }
+  .maptable .ccpick .cclabel { font-size: .78rem; color: var(--muted); }
+  .maptable .ccpick button.link { justify-self: start; text-align: left; }
+  .maptable .ccpick + button.link { display: block; margin-top: .35rem; }
+  .legend { overflow-x: auto; }
+  .legend table { border-collapse: collapse; font-size: .82rem; min-width: 560px; }
+  .legend th { background: none; border: none; text-align: left; font-size: .72rem; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); padding: 0 .9rem .15rem 0; }
+  .legend td { padding: .12rem .9rem .12rem 0; vertical-align: top; border: none; }
   button.link { border: none; background: none; padding: 0; font-size: .8rem; color: var(--jira); font-weight: 600; }
   button.link:hover { background: none; text-decoration: underline; }
   .rulesbox { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; margin-top: 1rem; }
@@ -1212,17 +1224,20 @@ INDEX_HTML = r"""<!doctype html>
 <section class="card" data-page="mapping">
   <h2>De-para de projetos <span class="muted">— em qual projeto do Odoo caem as horas de cada projeto do Jira</span></h2>
   <div class="legend">
-    <div><b>Projeto</b> — cada projeto do Jira vai para um projeto do Odoo.
-      <span class="muted">Categorias DAMS, PAMS, DEF, DEA, PEF, PEA (e ARQ, arquivados).</span></div>
-    <div><b>Componente</b> — o projeto do Odoo depende do componente da issue:
-      "Projeto Jira | Componente". <span class="muted">Categorias IMI e IPA.</span></div>
-    <div><b>Departamento</b> — depende do campo Departamento Dexterity da issue:
-      "Projeto Jira | Departamento". <span class="muted">Categoria ITPR.</span></div>
-    <div class="muted">Regra da empresa TI-04-016: a categoria (prefixo do nome no Jira) sugere o modo; a escolha final é sua.</div>
+    <table>
+      <tr><th>Categoria</th><th>Modo</th><th>No Jira</th><th>No Odoo</th></tr>
+      <tr><td>DAMS, PAMS, DEF, DEA, PEF, PEA <span class="muted">(e ARQ)</span></td><td><b>Projeto</b></td>
+        <td>Projeto</td><td>Projeto <span class="muted">— sempre projeto por projeto</span></td></tr>
+      <tr><td>IMI, IPA</td><td><b>Componente</b></td>
+        <td>Projeto + Componente</td><td>Projeto | Centro de custo <span class="muted">— você escolhe o centro de custo de cada componente</span></td></tr>
+      <tr><td>ITPR</td><td><b>Departamento</b></td>
+        <td>Projeto + Departamento Dexterity</td><td>Projeto | Centro de custo <span class="muted">— o departamento da issue é o centro de custo</span></td></tr>
+    </table>
+    <div class="muted">Regra da empresa TI-04-016: o modo é definido pela categoria (prefixo do nome do projeto no Jira).</div>
   </div>
   <div class="mapbar">
     <button class="mini" id="btnCatalog" title="busca de novo os projetos e componentes do Jira e os projetos e funcionários do Odoo">↻ Atualizar listas do Jira e do Odoo</button>
-    <button class="mini" id="btnApplyRule" title="coloca o modo sugerido nas linhas fora da regra ou nunca configuradas; não mexe nos destinos">✨ Aplicar regra da empresa</button>
+    <button class="mini" id="btnApplyRule" title="coloca cada projeto no modo da sua categoria; não apaga os destinos já preenchidos">✨ Aplicar regra da empresa</button>
     <input type="search" id="mapFilter" placeholder="filtrar por nome ou key…">
     <label><input type="checkbox" id="mapOnlySync"> mostrar só os que sincronizam</label>
     <span id="catalogState" class="muted"></span>
@@ -1237,7 +1252,7 @@ INDEX_HTML = r"""<!doctype html>
   <div class="table-wrap">
   <table id="projTable" class="maptable">
     <thead><tr><th style="width:5.5rem">Sincroniza</th><th>Projeto Jira</th>
-    <th style="width:10.5rem">Modo</th><th style="width:30%">Destino no Odoo</th>
+    <th style="width:12rem">Modo</th><th style="width:30%">Destino no Odoo</th>
     <th style="width:13rem">Situação</th></tr></thead>
     <tbody></tbody>
   </table>
@@ -1253,19 +1268,22 @@ INDEX_HTML = r"""<!doctype html>
       <label>Campo na issue do Jira:
         <input type="text" id="deptField" class="txt" placeholder="Departamento Dexterity"></label>
       <label><input type="checkbox" id="deptConcat"> montar automaticamente <b>"Projeto Jira | Departamento"</b>
-        <span class="muted">(ex.: ITPR | Tarefas Avulsas | FI - Financeiro)</span></label>
+        <span class="muted">(o departamento é o centro de custo — ex.: ITPR | Tarefas Avulsas | FI - Financeiro)</span></label>
       <label>Issue sem departamento:
         <select id="deptEmpty"><option value="erro">erro (pula até preencher no Jira)</option>
         <option value="projeto">usar o projeto padrão</option></select></label>
     </fieldset>
     <fieldset>
       <legend>Regras do modo Componente</legend>
-      <label><input type="checkbox" id="compConcat"> montar automaticamente <b>"Projeto Jira | Componente"</b>
-        <span class="muted">(ex.: IMI | Desenvolvimentos Claude | Dexterity Hub)</span></label>
-      <label>Issue sem componente:
-        <select id="compEmpty"><option value="projeto">usar o projeto padrão</option>
-        <option value="erro">erro (pula até preencher no Jira)</option></select></label>
-      <span class="muted">Issue com mais de um componente sempre vira erro.</span>
+      <span class="muted">O projeto do Odoo é <b>"Projeto Jira | Centro de custo"</b>
+        (ex.: IMI | Desenvolvimentos Claude | TI - Tecnologia). O centro de custo vem do de-para
+        de cada <b>projeto + componente</b>, preenchido na tabela acima.</span>
+      <span class="muted">Issue sem componente: usa o centro de custo da linha "issue sem componente"
+        do projeto; sem ele, vira erro.</span>
+      <span class="muted">Componente sem centro de custo: as horas são puladas com aviso.
+        Issue com mais de um componente sempre vira erro.</span>
+      <span id="compLegacy" class="warn-text hidden">⚠ O de-para salvo ainda usa a regra antiga
+        ("Projeto Jira | Componente"). Ao salvar, passa a valer só o centro de custo de cada componente.</span>
     </fieldset>
   </div>
   <label style="font-size:.85rem; display:block; margin-top:.7rem">
@@ -1559,6 +1577,11 @@ async function testConnection() {
 // escrevem nele: atualizar o catálogo, filtrar ou redesenhar não perde
 // edições ainda não salvas.
 const MODE_LABELS = { projeto: "Projeto", componente: "Componente", departamento: "Departamento" };
+const MODE_RULES = {
+  projeto: "sempre projeto por projeto (1 projeto do Jira → 1 projeto do Odoo)",
+  componente: "Projeto + Componente → Projeto | Centro de custo",
+  departamento: "Projeto + Departamento Dexterity → Projeto | Centro de custo",
+};
 const ALL_MODES = ["projeto", "componente", "departamento"];
 const PREFIX_ORDER = ["DAMS", "PAMS", "DEF", "DEA", "PEF", "PEA", "IMI", "IPA", "ITPR", "ARQ", ""];
 
@@ -1566,8 +1589,10 @@ function newMapRow(key) {
   return {
     key, name: key, category: "", prefix: "", allowed: ALL_MODES.slice(),
     suggested: "projeto", components: [], fromCatalog: false,
-    sync: false, mode: "projeto", dest: "", configured: false, open: false,
-    exc: { componente: {}, departamento: {} },     // valor minúsculo → {value, odoo}
+    sync: false, mode: "projeto", dest: "", configured: false, open: false, autoOpened: false,
+    // por valor minúsculo → {value, odoo}; no componente também {cc} (centro
+    // de custo) e a chave "" é a issue sem componente
+    exc: { componente: {}, departamento: {} },
     extra: { componente: [], departamento: [] },   // valores acrescentados à mão
   };
 }
@@ -1587,14 +1612,26 @@ function setDirty(value) {
   if (value) show("mapMsg", "");
 }
 function touch() { setDirty(true); renderMissing(); }
-function modeRules(mode) { return mode === "componente" ? mapModel.comp : mapModel.dept; }
-function valueNoun(mode) { return mode === "componente" ? "componente" : "departamento"; }
+// modo fixado pela categoria (regra da empresa); "" = projeto sem categoria conhecida
+function ruleMode(r) { return r.allowed.length === 1 ? r.allowed[0] : ""; }
+function departments() { return (catalog && catalog.departments) || []; }
+function setMode(r, mode) {
+  r.mode = mode;
+  r.configured = true;
+  if (mode === "componente") adoptDefaultProject(r);
+}
+// o projeto que recebia todas as horas passa a ser o destino da issue sem
+// componente, até alguém escolher o centro de custo — nada muda de lugar sozinho
+function adoptDefaultProject(r) {
+  if (r.dest.trim() && !r.exc.componente[""])
+    r.exc.componente[""] = { value: "", odoo: r.dest.trim(), cc: "" };
+}
 
 function renderMapping(mapping) {
   const m = {
     rows: {}, restrict: !!mapping.restrict_to_mapped_projects,
     dept: { field: "", concat: false, empty: "erro" },
-    comp: { concat: true, empty: "projeto" },
+    compLegacyConcat: false,
   };
   const row = key => (m.rows[key] = m.rows[key] || newMapRow(key));
   for (const p of mapping.projects || [])
@@ -1613,27 +1650,32 @@ function renderMapping(mapping) {
       const key = String(k).trim().toUpperCase();
       if (key) Object.assign(row(key), { sync: true, configured: true, mode });
     }
-  // exceções: as do projeto primeiro; as globais (arquivos antigos, sem
-  // "projeto") aparecem em todos os projetos daquele modo
+  // linhas do de-para: as do projeto primeiro; as globais (arquivos antigos,
+  // sem "projeto") aparecem em todos os projetos daquele modo
   for (const [mode, routing] of routings)
     for (const global of [false, true])
       for (const ex of routing.map || []) {
+        const comp = mode === "componente";
         const value = String(ex[mode] || "").trim();
         const odoo = String(ex.odoo || "").trim();
         const proj = String(ex.projeto || "").trim().toUpperCase();
-        if (!value || !odoo || global === !!proj) continue;
+        const cc = comp && proj ? String(ex.centro_custo || "").trim() : "";
+        if (global === !!proj || (!odoo && !cc)) continue;
+        if (!value && !(comp && proj)) continue;   // sem valor só vale a "issue sem componente"
         const keys = proj ? [proj] : Object.keys(m.rows).filter(k => m.rows[k].mode === mode);
         for (const key of keys) {
           const r = row(key);
-          if (!r.exc[mode][value.toLowerCase()]) r.exc[mode][value.toLowerCase()] = { value, odoo };
+          if (!r.exc[mode][value.toLowerCase()]) r.exc[mode][value.toLowerCase()] = { value, odoo, cc };
         }
       }
   const dept = mapping.department_routing || {};
   m.dept = { field: String(dept.field || "Departamento Dexterity"), concat: !!dept.concat,
              empty: dept.empty === "projeto" ? "projeto" : "erro" };
   const comp = mapping.component_routing || {};
-  m.comp = { concat: comp.concat === undefined ? true : !!comp.concat,
-             empty: comp.empty === "erro" ? "erro" : "projeto" };
+  m.compLegacyConcat = !!comp.concat && (comp.projects || []).length > 0;
+  // arquivos antigos: o "projeto padrão" da key recebia a issue sem componente
+  if (comp.empty !== "erro")
+    for (const r of Object.values(m.rows)) if (r.mode === "componente") adoptDefaultProject(r);
   mapModel = m;
 
   const userBody = document.querySelector("#userTable tbody");
@@ -1651,8 +1693,7 @@ function renderMapControls() {
   document.getElementById("deptField").value = mapModel.dept.field;
   document.getElementById("deptConcat").checked = mapModel.dept.concat;
   document.getElementById("deptEmpty").value = mapModel.dept.empty;
-  document.getElementById("compConcat").checked = mapModel.comp.concat;
-  document.getElementById("compEmpty").value = mapModel.comp.empty;
+  document.getElementById("compLegacy").classList.toggle("hidden", !mapModel.compLegacyConcat);
 }
 
 /* catálogo ao vivo: Jira (projetos, componentes, departamentos) e Odoo */
@@ -1665,7 +1706,15 @@ function mergeCatalog() {
       allowed: (p.allowed_modes && p.allowed_modes.length) ? p.allowed_modes : ALL_MODES.slice(),
       suggested: p.suggested_mode || "projeto", components: p.components || [], fromCatalog: true,
     });
+    // linha nunca configurada já nasce no modo da categoria
+    if (!r.configured && ruleMode(r)) r.mode = ruleMode(r);
   }
+  // abre sozinho (uma vez) o projeto com componente ainda sem centro de custo
+  for (const r of Object.values(mapModel.rows))
+    if (r.sync && r.mode === "componente" && !r.autoOpened) {
+      r.autoOpened = true;
+      if (routedValues(r).some(v => !componentTarget(r, v))) r.open = true;
+    }
 }
 function fillDatalist(id, values) {
   const list = document.getElementById(id);
@@ -1687,7 +1736,7 @@ function indexCatalog() {
   }
   fillDatalist("dlOdooProjects", (catalog && catalog.odoo_projects || []).map(p => p.name));
   fillDatalist("dlOdooEmails", (catalog && catalog.odoo_employees || []).map(e => e.email).filter(Boolean));
-  fillDatalist("dlDepartments", (catalog && catalog.departments) || []);
+  fillDatalist("dlDepartments", departments());
 }
 function renderCatalogState() {
   if (!catalog) return;
@@ -1734,9 +1783,11 @@ function odooStatus(name) {
                                 : { text: "✓ existe no Odoo (arquivado)", cls: "ok-text" };
   return { text: "✕ não existe no Odoo", cls: "err-text" };
 }
+// valores conhecidos da linha: componentes do projeto (ou departamentos do
+// Jira), mais os do de-para salvo e os acrescentados à mão
 function routedValues(r) {
   const mode = r.mode;
-  const base = mode === "componente" ? r.components : ((catalog && catalog.departments) || []);
+  const base = mode === "componente" ? r.components : departments();
   const seen = new Set();
   const out = [];
   for (const v of [...base, ...Object.values(r.exc[mode]).map(e => e.value), ...r.extra[mode]]) {
@@ -1745,18 +1796,32 @@ function routedValues(r) {
   }
   return out;
 }
+// departamento: "Projeto Jira | Departamento" (o departamento é o centro de custo)
 function autoTarget(r, value) {
-  return modeRules(r.mode).concat ? `${r.name} | ${value}` : "";
+  return mapModel.dept.concat ? `${r.name} | ${value}` : "";
 }
-function routedTarget(r, value) {
-  const ex = r.exc[r.mode][value.toLowerCase()];
+function departmentTarget(r, value) {
+  const ex = r.exc.departamento[value.toLowerCase()];
   return (ex && ex.odoo.trim()) || autoTarget(r, value);
+}
+// componente ("" = issue sem componente): exceção → "Projeto Jira | Centro de custo"
+function componentEntry(r, value) {
+  const key = value.toLowerCase();
+  return r.exc.componente[key] || (r.exc.componente[key] = { value, odoo: "", cc: "" });
+}
+function componentTarget(r, value) {
+  const ex = r.exc.componente[value.toLowerCase()];
+  if (!ex) return "";
+  if (ex.odoo.trim()) return ex.odoo.trim();
+  return ex.cc ? `${r.name} | ${ex.cc}` : "";
 }
 function rowTargets(r) {
   // nomes de projeto Odoo que a linha usa (para "faltando no Odoo")
   if (r.mode === "projeto") return r.dest.trim() ? [r.dest.trim()] : [];
-  const names = routedValues(r).map(v => routedTarget(r, v)).filter(Boolean);
-  if (modeRules(r.mode).empty === "projeto" && r.dest.trim()) names.push(r.dest.trim());
+  if (r.mode === "componente")
+    return ["", ...routedValues(r)].map(v => componentTarget(r, v)).filter(Boolean);
+  const names = routedValues(r).map(v => departmentTarget(r, v)).filter(Boolean);
+  if (mapModel.dept.empty === "projeto" && r.dest.trim()) names.push(r.dest.trim());
   return names;
 }
 function missingTargets() {
@@ -1767,31 +1832,110 @@ function missingTargets() {
   return [...names].sort((a, b) => a.localeCompare(b, "pt-BR"));
 }
 const NOT_SYNCED = { text: "não sincroniza", cls: "muted" };
-function routedSummary(r) {
-  const noun = valueNoun(r.mode);
+function departmentSummary(r) {
   const values = routedValues(r);
-  const targets = values.map(v => routedTarget(r, v));
+  const targets = values.map(v => departmentTarget(r, v));
   const missing = odooByName ? targets.filter(t => t && !odooByName.has(t)).length : 0;
   const noRule = targets.filter(t => !t).length;
-  const label = `${r.open ? "▾" : "▸"} ${values.length} ${values.length === 1 ? "valor" : "valores"}`
+  const label = `${r.open ? "▾" : "▸"} ${values.length} ${values.length === 1 ? "departamento" : "departamentos"}`
     + (odooByName ? ` · ${missing} faltando no Odoo` : "");
   let status;
   if (!odooByName) status = { text: "— lista do Odoo não carregada", cls: "muted" };
   else if (missing) status = { text: `✕ ${missing} destino(s) não existem no Odoo`, cls: "err-text" };
-  else if (noRule) status = { text: `${noRule} valor(es) sem destino`, cls: "warn-text" };
-  else if (!values.length) status = { text: `nenhum ${noun} conhecido no Jira`, cls: "muted" };
+  else if (noRule) status = { text: `${noRule} departamento(s) sem destino`, cls: "warn-text" };
+  else if (!values.length) status = { text: "nenhum departamento conhecido no Jira", cls: "muted" };
   else status = { text: "✓ todos os destinos existem", cls: "ok-text" };
-  // para onde vão as issues sem componente/departamento
+  // para onde vão as issues sem departamento
   let fallback;
-  if (modeRules(r.mode).empty !== "projeto")
-    fallback = { text: `issue sem ${noun}: vira erro`, cls: "muted" };
+  if (mapModel.dept.empty !== "projeto")
+    fallback = { text: "issue sem departamento: vira erro", cls: "muted" };
   else if (!r.dest.trim())
-    fallback = { text: `sem projeto padrão: issue sem ${noun} é pulada`, cls: "warn-text" };
+    fallback = { text: "sem projeto padrão: issue sem departamento é pulada", cls: "warn-text" };
   else {
     const st = odooStatus(r.dest);
     fallback = { text: "padrão: " + st.text, cls: st.cls };
   }
   return { label, status, fallback };
+}
+function componentSummary(r) {
+  const values = routedValues(r);
+  const targets = values.map(v => componentTarget(r, v));
+  const missing = odooByName ? targets.filter(t => t && !odooByName.has(t)).length : 0;
+  const noRule = targets.filter(t => !t).length;
+  const n = values.length;
+  let label = `${r.open ? "▾" : "▸"} ` + (n ? `${n} ${n === 1 ? "componente" : "componentes"}` : "nenhum componente no Jira");
+  if (noRule) label += ` · ${noRule} sem centro de custo`;
+  if (missing) label += ` · ${missing} faltando no Odoo`;
+  let status;
+  if (!n) status = { text: "", cls: "" };
+  else if (missing || noRule) {
+    const parts = [];
+    if (missing) parts.push(`✕ ${missing} destino(s) de componente não existem no Odoo`);
+    if (noRule) parts.push(`${noRule} componente(s) sem centro de custo`);
+    status = { text: parts.join(" · "), cls: missing ? "err-text" : "warn-text" };
+  }
+  else if (!odooByName) status = { text: "componentes: lista do Odoo não carregada", cls: "muted" };
+  else status = { text: "✓ componentes com destino no Odoo", cls: "ok-text" };
+  return { label, status };
+}
+
+/* seletor de centro de custo de um (projeto, componente); value "" = issue sem
+   componente. Escolher o centro de custo limpa a exceção (vale a última ação). */
+function costCenterPicker(r, value, onChange) {
+  const ex = componentEntry(r, value);
+  const list = departments();
+  const wrap = el("div", { className: "ccpick" });
+  const tip = "centro de custo (Departamento Dexterity) que recebe estas horas";
+  let picker;
+  if (list.length) {
+    picker = el("select", { disabled: !r.sync, title: tip });
+    picker.appendChild(el("option", { value: "" }, "— escolha o centro de custo —"));
+    let known = false;
+    for (const d of list) {
+      const selected = d.toLowerCase() === ex.cc.toLowerCase();
+      known = known || selected;
+      picker.appendChild(el("option", { value: d, selected }, d));
+    }
+    if (ex.cc && !known)
+      picker.appendChild(el("option", { value: ex.cc, selected: true }, ex.cc + " (fora da lista do Jira)"));
+  } else {
+    picker = el("input", { type: "text", value: ex.cc, disabled: !r.sync, title: tip,
+                           placeholder: "centro de custo (ex.: TI - Tecnologia)" });
+  }
+  const derived = el("div", { className: "pattern" });
+  const exInput = el("input", { type: "text", value: ex.odoo, disabled: !r.sync,
+                                placeholder: "exceção: nome exato de outro projeto do Odoo" });
+  exInput.setAttribute("list", "dlOdooProjects");
+  const exLink = el("button", { className: "link", disabled: !r.sync,
+    title: "para quando o projeto do Odoo não segue o padrão Projeto | Centro de custo" },
+    "✎ exceção: usar outro projeto do Odoo");
+  const status = el("span", { className: "st" });
+  let exOpen = !!ex.odoo.trim();
+  const update = () => {
+    derived.textContent = ex.cc ? `${r.name} | ${ex.cc}` : "";
+    derived.classList.toggle("hidden", !ex.cc);
+    derived.style.textDecoration = ex.odoo.trim() ? "line-through" : "none";
+    exInput.classList.toggle("hidden", !exOpen);
+    exLink.classList.toggle("hidden", exOpen);
+    const target = componentTarget(r, value);
+    if (!r.sync) setStatus(status, { text: "", cls: "" });
+    else if (target) setStatus(status, odooStatus(target));
+    else setStatus(status, value
+      ? { text: "sem centro de custo — horas puladas com aviso", cls: "warn-text" }
+      : { text: "sem centro de custo — issue sem componente vira erro", cls: "warn-text" });
+  };
+  picker.addEventListener(list.length ? "change" : "input", () => {
+    ex.cc = picker.value.trim();
+    ex.odoo = ""; exInput.value = ""; exOpen = false;
+    r.configured = true; update(); onChange(); touch();
+  });
+  exInput.addEventListener("input", () => {
+    ex.odoo = exInput.value; r.configured = true; update(); onChange(); touch();
+  });
+  exLink.addEventListener("click", () => { exOpen = true; update(); exInput.focus(); });
+  update();
+  wrap.append(picker, derived, exLink, exInput);
+  return { wrap, status };
 }
 
 /* tabela de projetos */
@@ -1822,9 +1966,9 @@ function renderProjRows() {
     const group = groups.get(prefix);
     if (!group) continue;
     group.sort((a, b) => a.name.localeCompare(b.name, "pt-BR") || a.key.localeCompare(b.key));
-    const modes = prefix ? group[0].allowed.map(m => MODE_LABELS[m]).join(" ou ") : "";
-    const header = prefix ? `${prefix} — modo pela regra da empresa: ${modes}`
-                          : "Sem categoria conhecida (ou fora da lista do Jira)";
+    const rule = prefix ? ruleMode(group[0]) : "";
+    const header = !prefix ? "Sem categoria conhecida (ou fora da lista do Jira) — escolha o modo"
+      : rule ? `${prefix} — modo ${MODE_LABELS[rule]}: ${MODE_RULES[rule]}` : prefix;
     const tr = el("tr", { className: "grp" });
     tr.appendChild(el("td", { colSpan: 5 }, header));
     body.appendChild(tr);
@@ -1834,7 +1978,7 @@ function renderProjRows() {
 }
 function projRowEls(r) {
   const tr = el("tr", { className: r.sync ? "" : "off" });
-  const routed = r.mode !== "projeto";
+  const rule = ruleMode(r);
 
   const sync = el("input", { type: "checkbox", checked: r.sync, title: "incluir este projeto no de-para" });
   sync.addEventListener("change", () => {
@@ -1854,23 +1998,27 @@ function projRowEls(r) {
   }
   tr.appendChild(cell(el("div", { className: "pname" }, r.name), meta));
 
-  const select = el("select", { disabled: !r.sync, title: "como as horas deste projeto chegam ao Odoo" });
-  for (const mode of ALL_MODES) {
-    const allowed = r.allowed.includes(mode);
-    select.appendChild(el("option", { value: mode, selected: r.mode === mode },
-      MODE_LABELS[mode] + (allowed ? "" : " (fora da regra)")));
+  // modo: fixo pela categoria; só há escolha sem categoria conhecida ou
+  // enquanto uma linha antiga ainda está fora da regra
+  if (rule && r.mode === rule) {
+    tr.appendChild(cell(el("span", { className: "modefix",
+      title: `definido pela categoria ${r.prefix} (regra da empresa TI-04-016)` }, "🔒 " + MODE_LABELS[rule])));
+  } else {
+    const select = el("select", { disabled: !r.sync, title: "como as horas deste projeto chegam ao Odoo" });
+    for (const mode of (rule ? [r.mode, rule] : ALL_MODES))
+      select.appendChild(el("option", { value: mode, selected: r.mode === mode },
+        MODE_LABELS[mode] + (rule && mode !== rule ? " (fora da regra)" : "")));
+    select.addEventListener("change", () => { setMode(r, select.value); touch(); renderProjRows(); });
+    tr.appendChild(cell(select));
   }
-  select.addEventListener("change", () => {
-    r.mode = select.value; r.configured = true; touch(); renderProjRows();
-  });
-  tr.appendChild(cell(select));
 
   const status = el("span", { className: "st" });
-  const alert = r.allowed.includes(r.mode) ? null
-    : el("span", { className: "st warn-text" }, "⚠ modo fora da regra da empresa (TI-04-016)");
+  const alert = (!rule || r.mode === rule) ? null
+    : el("span", { className: "st warn-text" },
+        `⚠ fora da regra da empresa: a categoria ${r.prefix} usa o modo ${MODE_LABELS[rule]}`);
   const out = [tr];
   let fallbackStatus = null;
-  if (!routed) {
+  if (r.mode === "projeto") {
     const input = el("input", { type: "text", value: r.dest, disabled: !r.sync,
                                 placeholder: "nome exato do projeto no Odoo" });
     input.setAttribute("list", "dlOdooProjects");
@@ -1878,26 +2026,39 @@ function projRowEls(r) {
     input.addEventListener("input", () => { r.dest = input.value; r.configured = true; update(); touch(); });
     update();
     tr.appendChild(cell(input));
+  } else if (r.mode === "componente") {
+    // a issue sem componente fica à vista: na maioria dos projetos é o único destino
+    const toggle = el("button", { className: "link", title: "mostrar os componentes e os centros de custo" });
+    const refreshSummary = () => {
+      const summary = componentSummary(r);
+      toggle.textContent = summary.label;
+      setStatus(status, r.sync ? summary.status : NOT_SYNCED);
+    };
+    const picker = costCenterPicker(r, "", refreshSummary);
+    picker.wrap.prepend(el("span", { className: "cclabel" }, "Issue sem componente → centro de custo:"));
+    toggle.addEventListener("click", () => { r.open = !r.open; renderProjRows(); });
+    refreshSummary();
+    fallbackStatus = picker.status;
+    tr.appendChild(cell(picker.wrap, toggle));
+    if (r.open) out.push(...componentRowEls(r, refreshSummary));
   } else {
-    const rules = modeRules(r.mode);
-    const noun = valueNoun(r.mode);
-    const pattern = rules.concat ? `${r.name} | ‹${noun}›`
-                                 : "só as exceções (montagem automática desligada)";
-    const toggle = el("button", { className: "link", title: "mostrar os valores e as exceções" });
+    const pattern = mapModel.dept.concat ? `${r.name} | ‹departamento›`
+                                         : "só as exceções (montagem automática desligada)";
+    const toggle = el("button", { className: "link", title: "mostrar os departamentos e as exceções" });
     fallbackStatus = el("span", { className: "st" });
     const refreshSummary = () => {
-      const summary = routedSummary(r);
+      const summary = departmentSummary(r);
       toggle.textContent = summary.label;
       setStatus(status, r.sync ? summary.status : NOT_SYNCED);
       setStatus(fallbackStatus, r.sync ? summary.fallback : { text: "", cls: "" });
     };
     toggle.addEventListener("click", () => { r.open = !r.open; renderProjRows(); });
     const kids = [el("div", { className: "pattern" }, pattern)];
-    if (rules.empty === "projeto") {
-      // o projeto padrão fica à vista: é para onde vão as issues sem valor
+    if (mapModel.dept.empty === "projeto") {
+      // o projeto padrão fica à vista: é para onde vão as issues sem departamento
       const input = el("input", { type: "text", value: r.dest, disabled: !r.sync,
-                                  placeholder: `padrão para issue sem ${noun}`,
-                                  title: `projeto do Odoo que recebe as horas das issues sem ${noun}` });
+                                  placeholder: "padrão para issue sem departamento",
+                                  title: "projeto do Odoo que recebe as horas das issues sem departamento" });
       input.setAttribute("list", "dlOdooProjects");
       input.addEventListener("input", () => {
         r.dest = input.value; r.configured = true; refreshSummary(); touch();
@@ -1907,21 +2068,49 @@ function projRowEls(r) {
     kids.push(toggle);
     refreshSummary();
     tr.appendChild(cell(...kids));
-    if (r.open) out.push(...subRowEls(r, refreshSummary));
+    if (r.open) out.push(...departmentRowEls(r, refreshSummary));
   }
-  tr.appendChild(cell(status, fallbackStatus, alert));
+  // no componente a 1ª linha da situação é a da issue sem componente
+  tr.appendChild(r.mode === "componente" ? cell(fallbackStatus, status, alert)
+                                         : cell(status, fallbackStatus, alert));
   return out;
 }
-function subRowEls(r, refreshSummary) {
+function addValueRow(r, noun, listId) {
   const mode = r.mode;
-  const rules = modeRules(mode);
-  const noun = valueNoun(mode);
+  const add = el("tr", { className: r.sync ? "sub" : "sub off" });
+  const addInput = el("input", { type: "text", disabled: !r.sync,
+                                 placeholder: `outro ${noun} (valor exato no Jira)` });
+  if (listId) addInput.setAttribute("list", listId);
+  const addBtn = el("button", { className: "mini", disabled: !r.sync }, `+ outro ${noun}`);
+  const addValue = () => {
+    const value = addInput.value.trim();
+    if (!value) return;
+    if (!routedValues(r).some(v => v.toLowerCase() === value.toLowerCase())) r.extra[mode].push(value);
+    touch(); renderProjRows();
+  };
+  addBtn.addEventListener("click", addValue);
+  addInput.addEventListener("keydown", e => { if (e.key === "Enter") addValue(); });
+  add.append(el("td"), cell(addInput), cell(addBtn), el("td"), el("td"));
+  return add;
+}
+function componentRowEls(r, refreshSummary) {
+  const out = [];
+  for (const value of routedValues(r)) {
+    const tr = el("tr", { className: r.sync ? "sub" : "sub off" });
+    const picker = costCenterPicker(r, value, refreshSummary);
+    tr.append(el("td"), cell("↳ " + value), el("td"), cell(picker.wrap), cell(picker.status));
+    out.push(tr);
+  }
+  out.push(addValueRow(r, "componente", ""));
+  return out;
+}
+function departmentRowEls(r, refreshSummary) {
   const out = [];
   const sub = () => el("tr", { className: r.sync ? "sub" : "sub off" });
   for (const value of routedValues(r)) {
     const tr = sub();
     const auto = autoTarget(r, value);
-    const ex = r.exc[mode][value.toLowerCase()];
+    const ex = r.exc.departamento[value.toLowerCase()];
     // o nome montado aparece por extenso; o campo é só para a exceção
     const autoName = auto ? el("div", { className: "pattern" }, auto) : null;
     const input = el("input", { type: "text", value: ex ? ex.odoo : "", disabled: !r.sync,
@@ -1937,11 +2126,11 @@ function subRowEls(r, refreshSummary) {
     };
     input.addEventListener("input", () => {
       if (input.value.trim()) {
-        r.exc[mode][value.toLowerCase()] = { value, odoo: input.value };
+        r.exc.departamento[value.toLowerCase()] = { value, odoo: input.value };
       } else {
-        delete r.exc[mode][value.toLowerCase()];
+        delete r.exc.departamento[value.toLowerCase()];
         // mantém o valor visível mesmo sem exceção
-        if (!r.extra[mode].some(v => v.toLowerCase() === value.toLowerCase())) r.extra[mode].push(value);
+        if (!r.extra.departamento.some(v => v.toLowerCase() === value.toLowerCase())) r.extra.departamento.push(value);
       }
       update(); refreshSummary(); touch();
     });
@@ -1951,8 +2140,8 @@ function subRowEls(r, refreshSummary) {
   }
 
   const empty = sub();
-  empty.append(el("td"), cell(`↳ (issue sem ${noun})`), el("td"));
-  if (rules.empty === "projeto") {
+  empty.append(el("td"), cell("↳ (issue sem departamento)"), el("td"));
+  if (mapModel.dept.empty === "projeto") {
     // o campo do projeto padrão fica na linha do projeto, acima
     empty.append(el("td", { colSpan: 2, className: "muted" },
       "vai para o projeto padrão da linha do projeto (sem ele, é pulada com aviso)"));
@@ -1961,22 +2150,7 @@ function subRowEls(r, refreshSummary) {
       "vira erro até ser preenchido no Jira"));
   }
   out.push(empty);
-
-  const add = sub();
-  const addInput = el("input", { type: "text", disabled: !r.sync,
-                                 placeholder: `outro ${noun} (valor exato no Jira)` });
-  if (mode === "departamento") addInput.setAttribute("list", "dlDepartments");
-  const addBtn = el("button", { className: "mini", disabled: !r.sync }, "+ outro valor");
-  const addValue = () => {
-    const value = addInput.value.trim();
-    if (!value) return;
-    if (!routedValues(r).some(v => v.toLowerCase() === value.toLowerCase())) r.extra[mode].push(value);
-    touch(); renderProjRows();
-  };
-  addBtn.addEventListener("click", addValue);
-  addInput.addEventListener("keydown", e => { if (e.key === "Enter") addValue(); });
-  add.append(el("td"), cell(addInput), cell(addBtn), el("td"), el("td"));
-  out.push(add);
+  out.push(addValueRow(r, "departamento", "dlDepartments"));
   return out;
 }
 
@@ -2021,21 +2195,24 @@ async function createMissing() {
   }
 }
 
-/* aplicar regra da empresa: só corrige modos fora da regra ou linhas
-   nunca configuradas; destinos e modos válidos ficam como estão */
+/* aplicar regra da empresa: põe cada projeto no modo da sua categoria; os
+   destinos já preenchidos ficam como estão */
 function applyCompanyRule() {
   if (!mapModel) return;
-  let changed = 0;
+  const changed = [];
   for (const r of Object.values(mapModel.rows)) {
-    if ((!r.allowed.includes(r.mode) || !r.configured) && r.mode !== r.suggested) {
-      r.mode = r.suggested;
-      changed += 1;
+    const rule = ruleMode(r);
+    if (rule && r.mode !== rule) {
+      setMode(r, rule);
+      if (r.mode === "componente") r.open = true;
+      changed.push(r.key);
     }
   }
-  if (changed) touch();
+  if (changed.length) touch();
   renderProjRows();
-  show("mapMsg", changed ? `regra aplicada: ${changed} linha(s) com o modo ajustado — revise e salve`
-                         : "nada a ajustar: todas as linhas já seguem a regra", changed ? "warn-text" : "ok-text");
+  show("mapMsg", changed.length
+    ? `regra aplicada: ${changed.length} projeto(s) com o modo ajustado (${changed.join(", ")}) — revise os destinos e salve`
+    : "nada a ajustar: todos os projetos já seguem a regra", changed.length ? "warn-text" : "ok-text");
 }
 function addProjectByKey() {
   const key = document.getElementById("addKey").value.trim().toUpperCase();
@@ -2085,21 +2262,30 @@ function collectMapping() {
   const rows = Object.values(mapModel.rows).filter(r => r.sync);
   const byDest = new Map();
   for (const r of rows) {
-    const dest = r.dest.trim();
+    // no componente não há "projeto padrão": a issue sem componente tem a
+    // sua linha no de-para (centro de custo ou exceção)
+    const dest = r.mode === "componente" ? "" : r.dest.trim();
     if (!dest) continue;
     if (!byDest.has(dest)) byDest.set(dest, []);
     byDest.get(dest).push(r.key);
   }
   const projects = [...byDest].map(([odoo, jira]) => ({ odoo, jira }));
-  const routing = mode => {
-    const routed = rows.filter(r => r.mode === mode);
-    const map = [];
-    for (const r of routed)
-      for (const ex of Object.values(r.exc[mode]))
-        if (ex.odoo.trim()) map.push({ [mode]: ex.value, odoo: ex.odoo.trim(), projeto: r.key });
-    const rules = modeRules(mode);
-    return { projects: routed.map(r => r.key).sort(), concat: rules.concat, empty: rules.empty, map };
-  };
+  const deptRows = rows.filter(r => r.mode === "departamento");
+  const deptMap = [];
+  for (const r of deptRows)
+    for (const ex of Object.values(r.exc.departamento))
+      if (ex.odoo.trim()) deptMap.push({ departamento: ex.value, odoo: ex.odoo.trim(), projeto: r.key });
+  const compRows = rows.filter(r => r.mode === "componente");
+  const compMap = [];
+  for (const r of compRows)
+    for (const ex of Object.values(r.exc.componente)) {
+      const odoo = ex.odoo.trim();
+      if (!odoo && !ex.cc) continue;
+      const line = { projeto: r.key, componente: ex.value };
+      if (ex.cc) line.centro_custo = ex.cc;
+      if (odoo) line.odoo = odoo;
+      compMap.push(line);
+    }
   const users = [...document.querySelectorAll("#userTable tbody tr")].map(tr => {
     const [jira, odoo, nome] = [...tr.querySelectorAll("input")].map(i => i.value.trim());
     return { jira, odoo, nome };
@@ -2107,9 +2293,28 @@ function collectMapping() {
   return {
     restrict_to_mapped_projects: mapModel.restrict,
     projects, users,
-    department_routing: Object.assign({ field: mapModel.dept.field.trim() }, routing("departamento")),
-    component_routing: routing("componente"),
+    department_routing: {
+      field: mapModel.dept.field.trim(), projects: deptRows.map(r => r.key).sort(),
+      concat: mapModel.dept.concat, empty: mapModel.dept.empty, map: deptMap,
+    },
+    // regra nova: só o centro de custo decide (sem montar "Projeto | Componente")
+    component_routing: {
+      projects: compRows.map(r => r.key).sort(), concat: false, empty: "erro", map: compMap,
+    },
   };
+}
+// o que ainda fica de fora nos projetos por componente (não impede salvar)
+function componentPending() {
+  let semComponente = 0, componentes = 0;
+  for (const r of Object.values(mapModel.rows)) {
+    if (!r.sync || r.mode !== "componente") continue;
+    if (!componentTarget(r, "")) semComponente += 1;
+    componentes += routedValues(r).filter(v => !componentTarget(r, v)).length;
+  }
+  const parts = [];
+  if (semComponente) parts.push(`${semComponente} projeto(s) sem centro de custo para a issue sem componente`);
+  if (componentes) parts.push(`${componentes} componente(s) sem centro de custo`);
+  return parts.join(" e ");
 }
 async function saveMapping() {
   if (!mapModel) return;
@@ -2124,7 +2329,14 @@ async function saveMapping() {
     body: JSON.stringify(collectMapping()),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.ok && data.ok) { setDirty(false); show("mapMsg", "salvo ✓", "ok-text"); }
+  if (res.ok && data.ok) {
+    setDirty(false);
+    mapModel.compLegacyConcat = false;
+    renderMapControls();
+    const pending = componentPending();
+    show("mapMsg", pending ? `salvo ✓ — atenção: ${pending}; essas horas ficam de fora até você definir`
+                           : "salvo ✓", pending ? "warn-text" : "ok-text");
+  }
   else show("mapMsg", (data.errors || [data.error || "erro"]).join(" · "), "err-text");
 }
 
@@ -2143,11 +2355,10 @@ document.getElementById("restrict").addEventListener("change", e => {
 document.getElementById("deptField").addEventListener("input", e => {
   if (mapModel) { mapModel.dept.field = e.target.value; setDirty(true); }
 });
-for (const [id, mode, prop] of [["deptConcat", "dept", "concat"], ["compConcat", "comp", "concat"],
-                                ["deptEmpty", "dept", "empty"], ["compEmpty", "comp", "empty"]]) {
+for (const [id, prop] of [["deptConcat", "concat"], ["deptEmpty", "empty"]]) {
   document.getElementById(id).addEventListener("change", e => {
     if (!mapModel) return;
-    mapModel[mode][prop] = prop === "concat" ? e.target.checked : e.target.value;
+    mapModel.dept[prop] = prop === "concat" ? e.target.checked : e.target.value;
     touch();
     renderProjRows();
   });

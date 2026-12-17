@@ -512,7 +512,9 @@ class DepartmentConcatTest(unittest.TestCase):
 
 
 class ComponentRoutingTest(unittest.TestCase):
-    """Categorias IMI/IPA: projeto Odoo = "Projeto Jira | Componente"."""
+    """Categorias IMI/IPA: o componente da issue decide o projeto Odoo — pelo
+    centro de custo do de-para ("Projeto Jira | Centro de custo") ou, em
+    arquivos antigos, pela montagem "Projeto Jira | Componente"."""
 
     def make_engine(self, components, odoo_projects=None, issues=None, **cfg):
         comps = None if components is None else [{"name": c} for c in components]
@@ -598,8 +600,9 @@ class ComponentRoutingTest(unittest.TestCase):
         self.assertEqual((result.created, result.skipped), (0, 2))
         self.assertEqual(result.errors, [
             "ERRO JI-10: a issue não tem componente no Jira — preencha o "
-            "componente. Os apontamentos dela foram pulados e entrarão na "
-            "próxima sincronização após a correção."
+            "componente na issue ou defina no de-para o centro de custo das "
+            "issues sem componente de JI. Os apontamentos dela foram pulados e "
+            "entrarão na próxima sincronização após a correção."
         ])
 
     def test_two_components_is_an_error_once_per_issue(self):
@@ -623,7 +626,7 @@ class ComponentRoutingTest(unittest.TestCase):
         result = engine.run(SINCE)
         self.assertEqual((result.created, result.skipped), (0, 1))
         self.assertEqual(result.warnings, [
-            "componente 'Outros desenvolvimentos ou Skills' aponta para o projeto "
+            "componente 'Outros desenvolvimentos ou Skills' (JI) aponta para o projeto "
             "'IMI | Desenvolvimentos Claude | Outros desenvolvimentos ou Skills', "
             "mas ele não existe no Odoo (nem arquivado); worklogs serão pulados"
         ])
@@ -633,8 +636,82 @@ class ComponentRoutingTest(unittest.TestCase):
         result = engine.run(SINCE)
         self.assertEqual(result.skipped, 1)
         self.assertEqual(result.warnings, [
-            "componente 'Dexterity Hub' (JI) sem projeto Odoo no de-para — worklogs pulados"
+            "componente 'Dexterity Hub' (JI) sem centro de custo no de-para — worklogs pulados"
         ])
+
+    # ---- regra da empresa: (projeto, componente) → centro de custo
+
+    COST_CENTERS = {"JI": {"dexterity hub": "TI - Tecnologia", "": "R&D - Inovação & Melhoria"}}
+
+    def test_component_goes_to_project_and_cost_center(self):
+        engine = self.make_engine(
+            ["Dexterity Hub"],
+            odoo_projects=[
+                {"id": 74, "name": "IMI | Desenvolvimentos Claude | TI - Tecnologia"},
+                {"id": 75, "name": "IMI | Desenvolvimentos Claude | Dexterity Hub"},
+            ],
+            component_concat=False, component_empty="erro",
+            component_cost_centers=self.COST_CENTERS,
+        )
+        result = engine.run(SINCE)
+        self.assertEqual(result.created, 1)
+        self.assertEqual((result.warnings, result.errors), ([], []))
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 74)
+
+    def test_issue_without_component_uses_default_cost_center(self):
+        engine = self.make_engine(
+            [],
+            odoo_projects=[{"id": 76, "name": "IMI | Desenvolvimentos Claude | R&D - Inovação & Melhoria"}],
+            component_concat=False, component_empty="erro",
+            component_cost_centers=self.COST_CENTERS,
+        )
+        result = engine.run(SINCE)
+        self.assertEqual(result.created, 1)
+        self.assertEqual((result.warnings, result.errors), ([], []))
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 76)
+
+    def test_issue_without_component_exact_project_exception(self):
+        engine = self.make_engine(
+            [],
+            odoo_projects=[{"id": 77, "name": "Desenvolvimentos Claude"}],
+            component_concat=False, component_empty="erro",
+            component_map_by_project={"JI": {"": "Desenvolvimentos Claude"}},
+        )
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.errors), (1, []))
+        self.assertEqual(self.odoo.data["account.analytic.line"][0]["project_id"], 77)
+
+    def test_cost_center_project_missing_in_odoo_warns(self):
+        engine = self.make_engine(
+            [], component_concat=False, component_empty="erro",
+            component_cost_centers=self.COST_CENTERS,
+        )
+        result = engine.run(SINCE)
+        self.assertEqual((result.created, result.skipped), (0, 1))
+        self.assertEqual(result.warnings, [
+            "issue sem componente (JI) aponta para o projeto "
+            "'IMI | Desenvolvimentos Claude | R&D - Inovação & Melhoria', "
+            "mas ele não existe no Odoo (nem arquivado); worklogs serão pulados"
+        ])
+        self.assertNotIn("project.project", self.odoo.data)  # nada criado
+
+    def test_mapping_file_feeds_cost_centers(self):
+        from sync_jira_odoo.mapping import Mapping
+
+        cfg = make_config()
+        cfg.apply_mapping(Mapping(component_routing={
+            "projects": ["JI"], "concat": False, "empty": "erro",
+            "map": [
+                {"projeto": "JI", "componente": "Dexterity Hub", "centro_custo": "TI - Tecnologia"},
+                {"projeto": "JI", "componente": "", "centro_custo": "R&D - Inovação & Melhoria"},
+                {"projeto": "JI", "componente": "Legado", "odoo": "Projeto Legado"},
+            ],
+        }))
+        self.assertEqual(cfg.component_cost_centers, self.COST_CENTERS)
+        self.assertEqual(cfg.component_map_by_project, {"JI": {"legado": "Projeto Legado"}})
+        rule = cfg.routing_rules()[0]
+        self.assertEqual((rule.mode, rule.concat, rule.empty), ("componente", False, "erro"))
+        self.assertEqual(rule.cost_centers, self.COST_CENTERS)
 
     def test_project_outside_routing_is_untouched(self):
         # issue com componente, mas projeto CDV fora do roteamento: segue a key

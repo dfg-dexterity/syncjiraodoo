@@ -189,3 +189,68 @@ class ComponentRoutingMappingTest(unittest.TestCase):
         errors = Mapping(component_routing={
             "map": [{"componente": "Hub", "odoo": "A"}]}).validate()
         self.assertEqual(errors, ["roteamento por componente: informe as keys dos projetos Jira"])
+
+
+class CostCenterMappingTest(unittest.TestCase):
+    """De-para (projeto, componente) → centro de custo, regra IMI/IPA."""
+
+    ROUTING = {
+        "projects": ["JI", "DU"],
+        "concat": False,
+        "empty": "erro",
+        "map": [
+            {"projeto": "ji", "componente": "Dexterity Hub", "centro_custo": "TI - Tecnologia"},
+            {"projeto": "JI", "componente": "", "centro_custo": "R&D - Inovação & Melhoria"},
+            {"projeto": "DU", "componente": "", "odoo": "Dexterity University"},
+            {"projeto": "JI", "componente": "Legado", "centro_custo": "FI - Financeiro",
+             "odoo": "Projeto Legado"},
+        ],
+    }
+
+    def test_accessors(self):
+        mapping = Mapping(component_routing=dict(self.ROUTING))
+        self.assertEqual(mapping.validate(), [])
+        self.assertEqual(mapping.component_cost_centers(), {
+            "JI": {"dexterity hub": "TI - Tecnologia", "": "R&D - Inovação & Melhoria",
+                   "legado": "FI - Financeiro"},
+        })
+        # "" = issue sem componente; o nome exato fica nas exceções
+        self.assertEqual(mapping.component_map_by_project(), {
+            "DU": {"": "Dexterity University"}, "JI": {"legado": "Projeto Legado"},
+        })
+        self.assertEqual(mapping.component_map(), {})
+        self.assertFalse(mapping.component_concat())
+        self.assertEqual(mapping.component_empty(), "erro")
+
+    def test_roundtrip_keeps_cost_centers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mapping.json"
+            original = Mapping(component_routing=dict(self.ROUTING))
+            original.save(path)
+            self.assertEqual(Mapping.load(path), original)
+
+    def test_validation(self):
+        errors = Mapping(component_routing={
+            "projects": ["JI"],
+            "map": [
+                {"componente": "Hub", "centro_custo": "TI - Tecnologia"},          # sem projeto
+                {"projeto": "JI", "componente": "Sem destino"},                     # sem destino
+                {"componente": "", "odoo": "X"},                                    # vazio sem projeto
+                {"projeto": "JI", "componente": "", "centro_custo": "A"},
+                {"projeto": "JI", "componente": "", "odoo": "B"},                   # repetida
+            ],
+        }).validate()
+        self.assertEqual(len(errors), 4, errors)
+        text = " | ".join(errors)
+        self.assertIn("linha 1: o centro de custo vale por projeto", text)
+        self.assertIn("linha 2: preencha o centro de custo ou o projeto Odoo", text)
+        self.assertIn("linha 3: preencha os dois lados", text)
+        self.assertIn("a issue sem componente (projeto JI) aparece em mais de uma linha", text)
+
+    def test_department_rows_do_not_accept_cost_center(self):
+        # no departamento o próprio valor já é o centro de custo
+        errors = Mapping(department_routing={
+            "field": "Departamento Dexterity", "projects": ["TAD"],
+            "map": [{"departamento": "FI - Financeiro", "centro_custo": "X", "projeto": "TAD"}],
+        }).validate()
+        self.assertEqual(errors, ["roteamento por departamento, linha 1: preencha os dois lados"])

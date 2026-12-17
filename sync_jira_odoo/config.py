@@ -69,11 +69,13 @@ class Config:
     # exceções restritas a um projeto Jira: {KEY: {valor minúsculo: projeto Odoo}};
     # department_map acima guarda as globais
     department_map_by_project: dict[str, dict[str, str]] = field(default_factory=dict)
-    # Roteamento por componente da issue (categorias IMI/IPA) — mesma regra
-    # do departamento, com o componente no lugar do campo
+    # Roteamento por componente da issue (categorias IMI/IPA): o de-para
+    # (projeto, componente) → centro de custo decide o projeto Odoo
+    # "<projeto Jira> | <centro de custo>"; "" é a issue sem componente
     component_projects: list[str] = field(default_factory=list)
     component_map: dict[str, str] = field(default_factory=dict)
     component_map_by_project: dict[str, dict[str, str]] = field(default_factory=dict)
+    component_cost_centers: dict[str, dict[str, str]] = field(default_factory=dict)
     component_concat: bool = False
     component_empty: str = "projeto"
 
@@ -99,6 +101,7 @@ class Config:
                 empty=self.component_empty,
                 map_by_project=dict(self.component_map_by_project),
                 map_global=dict(self.component_map),
+                cost_centers=dict(self.component_cost_centers),
             ))
         return rules
 
@@ -116,6 +119,7 @@ class Config:
         self.component_projects = mapping.component_projects()
         self.component_map = mapping.component_map()
         self.component_map_by_project = mapping.component_map_by_project()
+        self.component_cost_centers = mapping.component_cost_centers()
         self.component_concat = mapping.component_concat()
         self.component_empty = mapping.component_empty()
         if mapping.restrict_to_mapped_projects and not self.jira_project_keys:

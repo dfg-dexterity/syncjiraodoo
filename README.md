@@ -179,52 +179,67 @@ A forma recomendada de configurar os mapeamentos é o arquivo **`mapping.json`**
 - **`restrict_to_mapped_projects`** — com `true`, só os projetos mapeados são
   sincronizados (a menos que `JIRA_PROJECT_KEYS`/`--projects` digam outra coisa).
   Projetos com roteamento por departamento ou por componente contam como mapeados.
-- **Três modos por projeto Jira** — cada projeto do Jira chega ao Odoo de
-  um destes jeitos (a categoria do projeto, prefixo do nome no Jira, só
-  *sugere* o modo — regra da empresa TI-04-016):
+- **Três modos, definidos pela categoria** — cada projeto do Jira chega ao
+  Odoo de um destes jeitos; quem decide é a categoria do projeto (prefixo do
+  nome no Jira), conforme a regra da empresa TI-04-016:
 
-  | Modo | Categorias | Projeto Odoo |
-  |---|---|---|
-  | Projeto | DAMS, PAMS, DEF, DEA, PEF, PEA, ARQ | a linha de `projects` da key |
-  | Componente | IMI, IPA | `"<nome do projeto Jira> \| <componente da issue>"` |
-  | Departamento | ITPR | `"<nome do projeto Jira> \| <Departamento Dexterity>"` |
+  | Categoria | Modo | No Jira | No Odoo |
+  |---|---|---|---|
+  | DAMS, PAMS, DEF, DEA, PEF, PEA (e ARQ) | Projeto | Projeto | Projeto — sempre projeto por projeto (linha de `projects` da key) |
+  | IMI, IPA | Componente | Projeto + Componente | `"<projeto Jira> \| <centro de custo>"` — o centro de custo vem do de-para de cada (projeto, componente) |
+  | ITPR | Departamento | Projeto + Departamento Dexterity | `"<projeto Jira> \| <centro de custo>"` — o departamento da issue é o centro de custo |
 
-- **`department_routing`** — roteamento por departamento: nos projetos Jira
-  listados (ex.: Tarefas Avulsas), o projeto Odoo é decidido pelo valor de um
-  campo da issue (ex.: "Departamento Dexterity"), não pela key.
+  Os centros de custo são as opções do campo "Departamento Dexterity" do
+  Jira. Projetos sem prefixo conhecido não têm regra: o modo é escolhido na
+  tela.
+- **`department_routing`** (ITPR) — o projeto Odoo é decidido pelo campo da
+  issue, não pela key:
   `{"field": "Departamento Dexterity", "projects": ["TAD", "RDF"],
   "concat": true, "empty": "erro", "map": []}`. Com `concat`, o projeto Odoo
-  é montado automaticamente como `"<nome do projeto Jira> | <departamento>"`
+  é montado como `"<nome do projeto Jira> | <departamento>"`
   (ex.: `ITPR | Tarefas Avulsas | FI - Financeiro`); linhas em `map`
-  funcionam como exceções e têm precedência.
-- **`component_routing`** — roteamento por componente (IMI/IPA), com a
-  mesma regra: `{"projects": ["JI", "DD"], "concat": true,
-  "empty": "projeto", "map": [{"componente": "Dexterity Hub",
-  "odoo": "Jira Insights", "projeto": "JI"}]}`. Issue com **mais de um
-  componente** é erro (aparece em vermelho, uma vez por issue) e os
-  apontamentos dela ficam de fora até sobrar um só componente.
-- **`empty`** — o que fazer com a issue sem valor: `"erro"` (padrão do
-  departamento: erro em vermelho, apontamentos pulados) ou `"projeto"`
-  (padrão do componente: usa o projeto Odoo da linha de `projects` daquela
-  key; sem essa linha, aviso e pula).
-- **Exceções** (`map`) podem ser **por projeto** (com `"projeto": "JI"`) ou
-  globais (sem `projeto`, formato antigo). Precedência: exceção do projeto →
-  exceção global → montagem automática (`concat`). A tela grava sempre com
-  `projeto`; arquivos antigos continuam válidos. Uma key não pode estar nos
-  dois roteamentos.
+  (`{"departamento", "odoo", "projeto"}`) funcionam como exceções e têm
+  precedência.
+- **`component_routing`** (IMI/IPA) — de-para (projeto, componente) →
+  centro de custo:
+
+  ```json
+  {"projects": ["JI", "DU"], "concat": false, "empty": "erro", "map": [
+    {"projeto": "JI", "componente": "Dexterity Hub", "centro_custo": "TI - Tecnologia"},
+    {"projeto": "JI", "componente": "", "centro_custo": "R&D - Inovação & Melhoria"},
+    {"projeto": "DU", "componente": "", "odoo": "Dexterity University"}
+  ]}
+  ```
+
+  `centro_custo` monta o projeto Odoo `"<nome do projeto Jira> | <centro de
+  custo>"`; `odoo` é a exceção (nome exato de outro projeto) e vence o
+  centro de custo. A linha com `"componente": ""` vale para a **issue sem
+  componente**. Componente sem linha gera aviso e é pulado; issue sem
+  componente e sem linha é erro; issue com **mais de um componente** é
+  sempre erro (em vermelho, uma vez por issue) — os apontamentos ficam de
+  fora até a correção.
+- **Arquivos antigos** continuam válidos: `"concat": true` no componente
+  (montava `"<projeto Jira> | <componente>"`), exceções globais (linhas sem
+  `projeto`) e `"empty": "projeto"` (issue sem valor usa o projeto Odoo da
+  linha de `projects` da key). A tela nova grava sempre no formato acima
+  (`concat: false`, `empty: "erro"`, linhas com `projeto`). Precedência:
+  exceção do projeto → exceção global → centro de custo → montagem antiga.
+  Uma key não pode estar nos dois roteamentos.
 - Nos modos roteados o projeto Odoo de destino precisa existir — nunca é
   criado automaticamente pela sincronização. Valor sem destino gera aviso e
   é pulado (nada se perde: corrija e rode de novo com `--since` retroativo).
   O Fechamento usa a mesma regra para dizer em qual projeto cada worklog
   deveria estar.
 - **Tela 🗺️ De-para** — uma linha por projeto do Jira, agrupada por
-  categoria: marque se sincroniza, escolha o modo e o destino. A tela busca
-  ao vivo (`GET /api/catalog`, cache de 5 min; botão ↻ força) os projetos,
-  componentes e departamentos do Jira e os projetos e funcionários do Odoo,
-  e mostra ✓/✕ para cada destino antes de salvar. "✨ Aplicar regra da
-  empresa" coloca o modo sugerido nas linhas fora da regra ou nunca
-  configuradas. A faixa "⚠ projetos de destino não existem no Odoo" lista o
-  que falta e, para administradores, **➕ Criar no Odoo** cria os marcados
+  categoria, com o modo travado (🔒) pela categoria. No modo Componente,
+  escolha o centro de custo da "issue sem componente" e o de cada
+  componente; a tela mostra o projeto Odoo resultante e ✓/✕ antes de salvar.
+  A tela busca ao vivo (`GET /api/catalog`, cache de 5 min; botão ↻ força)
+  os projetos, componentes e departamentos do Jira e os projetos e
+  funcionários do Odoo. Linhas antigas fora da regra aparecem com ⚠ e
+  "✨ Aplicar regra da empresa" as coloca no modo da categoria. A faixa
+  "⚠ projetos de destino não existem no Odoo" lista o que falta e, para
+  administradores, **➕ Criar no Odoo** cria os marcados
   (`POST /api/odoo-projects`, com planilha de horas habilitada; os que já
   existem, mesmo arquivados, são mantidos).
 - O arquivo tem precedência sobre `JIRA_ODOO_PROJECT_MAP` /
