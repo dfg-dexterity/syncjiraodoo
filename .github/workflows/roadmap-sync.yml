@@ -1,0 +1,65 @@
+# Mantém o roadmap igual no app (sync_jira_odoo/roadmap.json), no Notion e no
+# Jira — processo TI-14-032. Sem os secrets, o passo só avisa e termina verde.
+#
+# Secrets: NOTION_TOKEN, JIRA_USER, JIRA_API_TOKEN
+# Variável: ROADMAP_SYNC_ESCREVER=1 liga a gravação nas rodadas automáticas
+#           (push na main e diária); sem ela, elas só mostram o plano.
+name: Roadmap (app → Notion e Jira)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sync_jira_odoo/roadmap.json"
+      - "sync_jira_odoo/roadmap.py"
+      - "sync_jira_odoo/roadmap_sync.py"
+      - ".github/workflows/roadmap-sync.yml"
+  schedule:
+    - cron: "17 9 * * *" # todo dia às 06:17 de Brasília
+  workflow_dispatch:
+    inputs:
+      escrever:
+        description: "Gravar no Notion e no Jira (desmarcado = só mostra o plano)"
+        type: boolean
+        default: false
+      permitir_massa:
+        description: "Aceitar mais de 5 criações ou 3 cancelamentos (1ª carga)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roadmap-sync
+  cancel-in-progress: false
+
+jobs:
+  sincronizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validar o roadmap.json
+        run: python3 -m unittest tests.test_roadmap
+      - name: Sincronizar
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          JIRA_USER: ${{ secrets.JIRA_USER }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          EVENTO: ${{ github.event_name }}
+          ESCREVER_MANUAL: ${{ inputs.escrever }}
+          MASSA_MANUAL: ${{ inputs.permitir_massa }}
+          ESCREVER_AUTO: ${{ vars.ROADMAP_SYNC_ESCREVER }}
+        run: |
+          opcoes="--dry"
+          if [ "$EVENTO" = "workflow_dispatch" ]; then
+            if [ "$ESCREVER_MANUAL" = "true" ]; then opcoes=""; fi
+            if [ "$MASSA_MANUAL" = "true" ]; then opcoes="$opcoes --permitir-massa"; fi
+          elif [ "$ESCREVER_AUTO" = "1" ]; then
+            opcoes=""
+          fi
+          python3 -m sync_jira_odoo.roadmap_sync $opcoes --se-configurado --env-file ""

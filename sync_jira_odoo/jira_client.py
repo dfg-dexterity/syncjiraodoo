@@ -235,3 +235,34 @@ class JiraClient:
                 if options:
                     return options
         return []
+
+    # ---- escrita de issues (usada pela sincronização do roadmap) ----
+
+    def create_issue(self, fields: dict) -> str:
+        """Cria a issue e devolve a chave (POST /rest/api/3/issue; a descrição
+        vai em ADF)."""
+        created = self._request("POST", "/rest/api/3/issue", body={"fields": fields}) or {}
+        key = str(created.get("key") or "")
+        if not key:
+            raise JiraError("o Jira não devolveu a chave da issue criada")
+        return key
+
+    def update_issue(self, key: str, fields: dict) -> None:
+        self._request("PUT", f"/rest/api/3/issue/{urllib.parse.quote(key)}", body={"fields": fields})
+
+    def issue_transitions(self, key: str) -> list[dict]:
+        """Transições disponíveis agora, com os campos da tela de cada uma."""
+        data = self._request(
+            "GET",
+            f"/rest/api/3/issue/{urllib.parse.quote(key)}/transitions",
+            params={"expand": "transitions.fields"},
+        ) or {}
+        return list(data.get("transitions") or [])
+
+    def transition_issue(self, key: str, transition_id: str, fields: dict | None = None) -> None:
+        """Aplica a transição. Usa a API v2 de propósito: nela os campos de
+        texto longo da tela (ex.: motivo do cancelamento) são texto puro."""
+        body: dict = {"transition": {"id": str(transition_id)}}
+        if fields:
+            body["fields"] = fields
+        self._request("POST", f"/rest/api/2/issue/{urllib.parse.quote(key)}/transitions", body=body)

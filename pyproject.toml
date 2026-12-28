@@ -13,3 +13,6 @@ sync-jira-odoo = "sync_jira_odoo.__main__:main"
 
 [tool.setuptools]
 packages = ["sync_jira_odoo"]
+
+[tool.setuptools.package-data]
+sync_jira_odoo = ["roadmap.json"]

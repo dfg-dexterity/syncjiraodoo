@@ -36,6 +36,7 @@ from .jira_client import JiraClient
 from .logsetup import DEFAULT_RUN_LOG_FILE, configure_logging
 from .mapping import Mapping
 from .odoo_client import OdooClient, OdooError
+from .roadmap import RoadmapError, load as load_roadmap
 from .scheduler import (
     DEFAULT_SCHEDULE_FILE,
     Scheduler,
@@ -432,6 +433,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/audit":
             self._send_json({"running": runner.running, "audit": runner.audit})
+            return
+        if self.path == "/api/roadmap":
+            try:
+                self._send_json(load_roadmap().para_tela())
+            except RoadmapError as exc:
+                self._send_json({"error": str(exc), "itens": [], "entregues": []}, status=500)
             return
         if parsed.path == "/api/catalog":
             refresh = (parse_qs(parsed.query).get("refresh") or ["0"])[0] == "1"
@@ -950,6 +957,15 @@ INDEX_HTML = r"""<!doctype html>
   .tab:hover { background: var(--surface-2); color: var(--ink); }
   .tab.active { background: var(--ink); color: var(--bg); }
   section[data-page] { display: none; }
+  .rm-group { font-size: .92rem; margin: 1.3rem 0 .2rem; }
+  .rm-group .muted { margin-left: .4rem; }
+  .rm-item { border: 1px solid var(--line); border-radius: 11px; padding: .7rem .95rem; margin: .5rem 0; }
+  .rm-item b { display: block; font-size: .92rem; line-height: 1.4; }
+  .rm-item p { margin: .3rem 0 0; font-size: .84rem; color: var(--muted); line-height: 1.5; }
+  .rm-id {
+    font-size: .72rem; font-weight: 600; color: var(--muted); border: 1px solid var(--line-strong);
+    border-radius: 6px; padding: .05rem .38rem; margin-right: .5rem; white-space: nowrap;
+  }
 
   .card {
     background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
@@ -1107,6 +1123,7 @@ INDEX_HTML = r"""<!doctype html>
   <button class="tab" data-page="closing">📅 Fechamento</button>
   <button class="tab" data-page="mapping">🗺️ De-para</button>
   <button class="tab" data-page="activity">📋 Atividade</button>
+  <button class="tab" data-page="roadmap">🚀 Roadmap</button>
   <button class="tab" data-page="settings">⚙️ Configurações</button>
 </div></nav>
 
@@ -1428,6 +1445,15 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </section>
 
+<!-- ============ ROADMAP ============ -->
+<section class="card" data-page="roadmap">
+  <h2>🚀 Roadmap <span class="muted">— o que vem por aí no Sincronizador de Horas</span></h2>
+  <p class="sub">O que está em desenvolvimento, planejado e em avaliação. Tem uma ideia ou sentiu
+  falta de algo? Use o <b>🐞 Reportar problema</b> no topo da tela.
+  <a id="rmNotion" href="#" target="_blank" rel="noopener" style="display:none">🗂 Abrir o planejamento no Notion</a></p>
+  <div id="rmBody"><p class="muted">carregando…</p></div>
+</section>
+
 <!-- ============ ATIVIDADE ============ -->
 <section class="card" data-page="activity">
   <h2>Atividade</h2>
@@ -1480,7 +1506,7 @@ let importLog = [];
 let currentPage = "sync";
 
 /* ---------- navegação por abas ---------- */
-const PAGES = ["sync", "audit", "closing", "mapping", "activity", "settings"];
+const PAGES = ["sync", "audit", "closing", "mapping", "activity", "roadmap", "settings"];
 
 function renderPages() {
   for (const section of document.querySelectorAll("section[data-page]")) {
@@ -1498,6 +1524,7 @@ function showPage(name) {
   history.replaceState(null, "", "#" + name);
   renderPages();
   if (name === "mapping" && !catalogRequested) loadCatalog(false);
+  if (name === "roadmap" && !roadmapLoaded) loadRoadmap();
   window.scrollTo({ top: 0 });
 }
 
@@ -2785,6 +2812,60 @@ async function addTeamMember() {
     loadTeam();
   } else {
     show("teamMsg", data.error || "não foi possível criar", "err-text");
+  }
+}
+
+/* ---------- roadmap ---------- */
+let roadmapLoaded = false;
+const ROADMAP_GROUPS = [
+  ["fazendo", "🔨 Em desenvolvimento"],
+  ["planejado", "📌 Planejado"],
+  ["avaliacao", "🤔 Em avaliação"],
+];
+
+function roadmapCard(item) {
+  const card = el("div", { className: "rm-item" });
+  const title = el("b");
+  title.appendChild(el("span", { className: "rm-id" }, item.id));
+  title.appendChild(document.createTextNode(item.titulo));
+  card.appendChild(title);
+  card.appendChild(el("p", {}, item.descricao));
+  return card;
+}
+
+async function loadRoadmap() {
+  const body = document.getElementById("rmBody");
+  roadmapLoaded = true;
+  let data;
+  try {
+    const res = await fetch("/api/roadmap");
+    data = await res.json();
+    if (!res.ok) throw new Error(data.error || "erro " + res.status);
+  } catch (e) {
+    roadmapLoaded = false;  // tenta de novo na próxima vez que a aba abrir
+    body.replaceChildren(el("p", { className: "err-text" },
+      "Não foi possível carregar o roadmap agora. Tente de novo em instantes."));
+    return;
+  }
+  const link = document.getElementById("rmNotion");
+  if (data.notion_url) { link.href = data.notion_url; link.style.display = "inline"; }
+  body.replaceChildren();
+  for (const [stage, title] of ROADMAP_GROUPS) {
+    const items = (data.itens || []).filter(item => item.estagio === stage);
+    if (!items.length) continue;
+    const head = el("h3", { className: "rm-group" }, title);
+    head.appendChild(el("span", { className: "muted" }, "(" + items.length + ")"));
+    body.appendChild(head);
+    for (const item of items) body.appendChild(roadmapCard(item));
+  }
+  if (!(data.itens || []).length)
+    body.appendChild(el("p", { className: "muted" }, "Nenhum item no roadmap no momento."));
+  const done = data.entregues || [];
+  if (done.length) {
+    const box = el("details", { className: "adv" });
+    box.appendChild(el("summary", {}, "✅ Entregues (" + done.length + ")"));
+    for (const item of done) box.appendChild(roadmapCard(item));
+    body.appendChild(box);
   }
 }
 

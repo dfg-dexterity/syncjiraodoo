@@ -1,0 +1,176 @@
+{
+  "produto": "Sincronizador de Horas",
+  "notion": {
+    "processo": "TI-14-032",
+    "pagina": "https://app.notion.com/p/444c69371e178143ba06c2a2a47b8741",
+    "base": "https://app.notion.com/p/444c69371e1781e783c6f45e57e87862"
+  },
+  "jira": {
+    "url": "https://dexterityit.atlassian.net",
+    "projeto": "JI",
+    "epico": "JI-1103",
+    "tipo": "História",
+    "componente": "Sincronizador Horas JIRA Odoo",
+    "campo_departamento": "customfield_10924",
+    "departamento": "TI - Tecnologia",
+    "responsavel": "712020:3a98a142-a5ce-443c-b3f2-32cd080d2583"
+  },
+  "itens": [
+    {
+      "id": "S001",
+      "estagio": "planejado",
+      "titulo": "🔔 Aviso no Teams quando a sincronização automática falhar ou terminar com avisos",
+      "descricao": "Hoje a sincronização agendada roda sozinha, mas uma falha (Odoo fora do ar, token do Jira vencido) ou uma execução com avisos só é descoberta quando alguém abre a aba 📋 Atividade. O app passa a mandar uma mensagem no Teams ao administrador quando a execução automática falha ou termina com avisos, com o resumo e o link para a tela — e fica em silêncio quando deu tudo certo."
+    },
+    {
+      "id": "S002",
+      "estagio": "planejado",
+      "titulo": "🧹 Pendências de cadastro em uma lista só, antes de sincronizar",
+      "descricao": "Issue sem Departamento Dexterity (ITPR), sem componente ou sem centro de custo no de-para (IMI/IPA), projeto novo do Jira sem de-para e pessoa sem funcionário no Odoo hoje aparecem como erros ou avisos espalhados no fim da execução. Uma lista única de pendências, com o link de cada issue no Jira e o que falta preencher, mostra o que vai dar erro antes de rodar e quem precisa corrigir."
+    },
+    {
+      "id": "S003",
+      "estagio": "planejado",
+      "titulo": "♻️ Fila de apontamentos pulados, reprocessados sozinhos",
+      "descricao": "Apontamento pulado por falta de cadastro (autor sem funcionário, issue sem departamento ou componente) só volta a ser importado se alguém rodar de novo com a data “buscar desde” retroativa. O app passa a guardar o que pulou numa fila e tenta de novo a cada execução, até entrar ou alguém descartar — nada fica para trás por esquecimento."
+    },
+    {
+      "id": "S004",
+      "estagio": "planejado",
+      "titulo": "🩹 Corrigir a diferença direto do Fechamento",
+      "descricao": "A lista “Diferenças encontradas” do 📅 Fechamento mostra o que não bate entre Clockwork e Odoo, mas para corrigir é preciso ir à 🔍 Conferência e achar o mesmo apontamento. Cada diferença ganha a ação certa na própria linha (reimportar, apagar o que sobrou no Odoo, abrir a issue), com “corrigir todas” para o caso simples."
+    },
+    {
+      "id": "S005",
+      "estagio": "planejado",
+      "titulo": "📅 Fechamento agendado, com o resumo das diferenças no Teams",
+      "descricao": "O fechamento diário, semanal e mensal depende de alguém lembrar de abrir a tela e clicar. O app passa a rodar o fechamento sozinho (todo dia de manhã o dia anterior, segunda-feira a semana, dia 1º o mês) e manda o resumo no Teams: total do Clockwork, total do Odoo e as diferenças por projeto e por pessoa."
+    },
+    {
+      "id": "S006",
+      "estagio": "planejado",
+      "titulo": "📤 Exportar o fechamento, a conferência e a atividade para Excel",
+      "descricao": "As tabelas do 📅 Fechamento, da 🔍 Conferência e dos apontamentos importados só existem na tela. Botão “Exportar” em cada uma, gerando planilha no formato visual Dexterity (e CSV), para anexar ao fechamento mensal e mandar ao financeiro."
+    },
+    {
+      "id": "S007",
+      "estagio": "avaliacao",
+      "titulo": "🔒 Trava de período fechado",
+      "descricao": "Depois que o mês é fechado e faturado, uma edição tardia de worklog no Jira ainda muda as horas daquele mês no Odoo na sincronização seguinte. Com a trava, mês com fechamento aprovado não é mais alterado: a mudança tardia vira um aviso para alguém decidir, em vez de mexer num número já fechado."
+    },
+    {
+      "id": "S008",
+      "estagio": "avaliacao",
+      "titulo": "🗑️ Exclusões do Jira com prévia e confirmação",
+      "descricao": "Apagar um worklog no Jira só remove o lançamento do Odoo se alguém marcar a opção avançada “apagar no Odoo” — e a execução automática nunca apaga. Falta uma prévia do que seria removido (issue, pessoa, data, horas) com confirmação em lote, e a opção de ligar isso na agenda com um limite de segurança por execução."
+    },
+    {
+      "id": "S009",
+      "estagio": "planejado",
+      "titulo": "📊 Painel inicial com o estado da integração",
+      "descricao": "Para saber se está tudo em dia é preciso passar por três abas. Uma tela inicial com semáforo: última sincronização e a próxima agendada, pendências de cadastro, apontamentos pulados e diferenças abertas do último fechamento — cada cartão leva à tela onde se resolve."
+    },
+    {
+      "id": "S010",
+      "estagio": "planejado",
+      "titulo": "🎯 Sincronizar ou simular só um projeto, uma pessoa ou um período",
+      "descricao": "A tela só deixa escolher a data inicial; restringir a um projeto existe apenas pelo terminal (--projects). Filtros de projeto, pessoa e período na tela para simular ou sincronizar só um recorte — útil para corrigir um caso sem reprocessar tudo."
+    },
+    {
+      "id": "S011",
+      "estagio": "planejado",
+      "titulo": "🧑‍🤝‍🧑 De-para de pessoas sugerido automaticamente",
+      "descricao": "Quando entra alguém novo no Jira cujo e-mail está oculto ou é diferente do Odoo, os apontamentos são pulados até alguém cadastrar o par na mão. O app sugere o funcionário do Odoo pelo nome e e-mail, mostra quem está sem par e resolve com um clique."
+    },
+    {
+      "id": "S012",
+      "estagio": "avaliacao",
+      "titulo": "🏗️ Projeto criado no Odoo já completo",
+      "descricao": "O botão “Criar no Odoo” cria o projeto de destino só com o nome. Levar junto o que o financeiro preenche depois na mão: cliente, conta analítica / centro de custo, etiquetas e responsável, a partir da categoria do projeto no Jira."
+    },
+    {
+      "id": "S013",
+      "estagio": "avaliacao",
+      "titulo": "💵 Faturável × não faturável do Clockwork no Odoo",
+      "descricao": "O Clockwork Pro marca cada apontamento como faturável ou não, mas essa informação não chega ao Odoo — o faturamento separa na mão. Levar a marcação para o lançamento de horas (campo ou etiqueta) e mostrar a quebra no fechamento."
+    },
+    {
+      "id": "S014",
+      "estagio": "avaliacao",
+      "titulo": "⏱️ Estimativa do Jira como horas planejadas da tarefa no Odoo",
+      "descricao": "As tarefas chegam ao Odoo sem horas planejadas, então o Odoo não mostra consumido × previsto. Levar a estimativa original da issue para as horas alocadas da tarefa e manter atualizada."
+    },
+    {
+      "id": "S015",
+      "estagio": "avaliacao",
+      "titulo": "👋 Lembrete de horas não apontadas",
+      "descricao": "Dia útil sem apontamento só aparece no fechamento, quando já é tarde. O app avisa a pessoa no Teams quando o dia anterior ficou abaixo da jornada e mostra ao gestor quem está devendo horas na semana."
+    },
+    {
+      "id": "S016",
+      "estagio": "avaliacao",
+      "titulo": "↩️ Desfazer uma execução",
+      "descricao": "Se uma sincronização entra errada (de-para trocado, período errado), desfazer é manual, lançamento por lançamento no Odoo. Com o registro de importados, o app consegue reverter os lançamentos criados por uma execução específica, com prévia e confirmação."
+    },
+    {
+      "id": "S017",
+      "estagio": "planejado",
+      "titulo": "🚀 Produção atualizada sozinha depois do merge",
+      "descricao": "Toda entrega termina com um passo manual: entrar no servidor e rodar git pull e docker compose. Um deploy automático a cada merge na main (com volta para a versão anterior se o app não subir) elimina esse passo e a tarefa de “atualizar o servidor” de cada entrega."
+    },
+    {
+      "id": "S018",
+      "estagio": "planejado",
+      "titulo": "💾 Backup automático e histórico de versões do de-para",
+      "descricao": "De-para, usuários, agenda, fechamentos e registros vivem só no volume do servidor (sjo_data): se o disco se perde, perde-se tudo. Cópia diária para fora do servidor, restauração pela tela e histórico de versões do de-para (quem mudou, quando, e voltar a uma versão anterior)."
+    },
+    {
+      "id": "S019",
+      "estagio": "planejado",
+      "titulo": "📝 Trilha de auditoria",
+      "descricao": "O app não registra quem mudou o de-para, as conexões, a agenda ou a equipe, nem quem disparou cada execução manual. Um registro simples (quem, quando, o quê, antes e depois), visível ao administrador na 📋 Atividade."
+    },
+    {
+      "id": "S020",
+      "estagio": "planejado",
+      "titulo": "🩺 Monitor de disponibilidade e de agenda parada",
+      "descricao": "Se o servidor cair ou a agenda parar de rodar, ninguém é avisado. Uma rota de saúde (/healthz) que diz quando foi a última execução, vigiada por um monitor externo que avisa no Teams quando o app sai do ar ou a agenda atrasa."
+    },
+    {
+      "id": "S021",
+      "estagio": "planejado",
+      "titulo": "🧰 Testes de tela automáticos a cada PR",
+      "descricao": "Os testes de unidade rodam, mas os roteiros de tela (entrar, editar o de-para, fechar um período) são feitos à mão a cada entrega. Colocar esses roteiros com Playwright e um servidor de demonstração na CI, rodando em todo PR."
+    },
+    {
+      "id": "S022",
+      "estagio": "avaliacao",
+      "titulo": "🔑 Entrar com a conta Microsoft 365",
+      "descricao": "Cada pessoa tem uma senha própria do app, criada e trocada pelo administrador. Entrar com a conta Microsoft da Dexterity (a mesma do Teams) elimina senhas e desliga o acesso automaticamente quando alguém sai da empresa."
+    },
+    {
+      "id": "S023",
+      "estagio": "avaliacao",
+      "titulo": "👁️ Perfil somente leitura",
+      "descricao": "Hoje existem administrador e membro, e o membro pode sincronizar e mexer no de-para. Um perfil que só consulta conferência, fechamento e atividade — para financeiro e diretoria acompanharem sem risco de alterar nada."
+    },
+    {
+      "id": "S024",
+      "estagio": "avaliacao",
+      "titulo": "⚡ Sincronização quase em tempo real",
+      "descricao": "As horas chegam ao Odoo na próxima execução da agenda (de 30 minutos a um dia depois). Com o webhook de worklog do Jira, cada apontamento criado, editado ou apagado dispara a sincronização só daquele item, em segundos."
+    },
+    {
+      "id": "S025",
+      "estagio": "avaliacao",
+      "titulo": "🔗 Estado da sincronização dentro do Dexterity Hub",
+      "descricao": "Quem aponta no Dexterity Hub não sabe se as horas já chegaram ao Odoo. Uma leitura simples do Sincronizador (última execução, pendências da pessoa, diferenças do fechamento) exibida no Hub, com link para o app."
+    },
+    {
+      "id": "S026",
+      "estagio": "avaliacao",
+      "titulo": "✂️ Dividir a tela (web.py) em módulos por aba",
+      "descricao": "O servidor, o HTML e o JavaScript de todas as abas vivem num arquivo só, de quase 3.000 linhas — cada entrega relê tudo e o risco de quebrar outra aba cresce. Separar por aba (arquivos estáticos servidos pelo app) deixa as entregas mais rápidas e os testes de tela mais simples."
+    }
+  ]
+}

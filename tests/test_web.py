@@ -392,6 +392,63 @@ class ClosingEndpointsTest(WebTest):
         self.assertEqual(data["detail"]["label"], "dia 08/06/2026")
 
 
+class RoadmapEndpointTest(WebTest):
+    def test_roadmap_requires_login(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._request("/api/roadmap", cookie=None)
+        self.assertEqual(ctx.exception.code, 401)
+
+    def test_roadmap_lists_active_items_without_internal_settings(self):
+        roadmap_file = Path(self.tmp.name) / "roadmap.json"
+        roadmap_file.write_text(
+            json.dumps(
+                {
+                    "notion": {"pagina": "https://notion.example/roadmap"},
+                    "jira": {"projeto": "JI", "responsavel": "conta-interna"},
+                    "itens": [
+                        {"id": "S001", "estagio": "planejado", "titulo": "🔔 Aviso", "descricao": "A."},
+                        {"id": "S002", "estagio": "fazendo", "titulo": "🧹 Lista", "descricao": "B."},
+                        {"id": "S003", "estagio": "entregue", "titulo": "📤 Exportar", "descricao": "C.",
+                         "entregue_em": "2026-12-28"},
+                        {"id": "S004", "estagio": "fora", "titulo": "x", "descricao": "D."},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with unittest.mock.patch.dict(os.environ, {"ROADMAP_FILE": str(roadmap_file)}):
+            status, data = self._request("/api/roadmap")
+        self.assertEqual(status, 200)
+        self.assertEqual([i["id"] for i in data["itens"]], ["S001", "S002"])
+        self.assertEqual(data["itens"][1]["estagio_nome"], "Em desenvolvimento")
+        self.assertEqual([i["id"] for i in data["entregues"]], ["S003"])
+        self.assertEqual(data["notion_url"], "https://notion.example/roadmap")
+        self.assertNotIn("conta-interna", json.dumps(data))
+
+    def test_shipped_roadmap_is_served(self):
+        status, data = self._request("/api/roadmap")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(data["itens"]), 1)
+        self.assertTrue(data["notion_url"].startswith("https://"))
+
+    def test_broken_roadmap_file_returns_error_not_crash(self):
+        roadmap_file = Path(self.tmp.name) / "roadmap.json"
+        roadmap_file.write_text("{quebrado", encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ, {"ROADMAP_FILE": str(roadmap_file)}):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._request("/api/roadmap")
+        self.assertEqual(ctx.exception.code, 500)
+        self.assertEqual(json.loads(ctx.exception.read())["itens"], [])
+
+    def test_page_has_roadmap_tab(self):
+        req = urllib.request.Request(self.base_url + "/", headers={"Cookie": self.cookie})
+        with urllib.request.urlopen(req) as resp:
+            html = resp.read().decode()
+        self.assertIn('data-page="roadmap">🚀 Roadmap</button>', html)
+        self.assertIn('<section class="card" data-page="roadmap">', html)
+        self.assertIn('"activity", "roadmap", "settings"', html)
+
+
 class CatalogEndpointsTest(WebTest):
     """Catálogo do de-para e criação de projetos no Odoo, com dublês."""
 
