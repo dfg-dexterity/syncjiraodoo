@@ -337,10 +337,58 @@ Todos ficam no diretório de execução, fora do versionamento:
 - **Descrição:** texto do comentário do worklog (ADF achatado para texto puro)
   ou, sem comentário, o resumo da issue.
 
+## Roadmap (app, Notion e Jira sempre iguais)
+
+O que vem por aí no Sincronizador fica em três lugares que dizem a mesma
+coisa — processo **TI-14-032** no Notion:
+
+| Onde | O que guarda | Quem manda |
+|---|---|---|
+| `sync_jira_odoo/roadmap.json` (aba **🚀 Roadmap** do app) | id `S###`, título, descrição, estágio e ordem | o app |
+| Base "🗂 Roadmap da solução — Sincronizador de Horas" (Notion) | o mesmo + onda, categoria, tamanho, impacto, prioridade, pré-requisitos, decisão pendente… | o Notion, no que é planejamento |
+| Histórias `S### <título>` no épico **JI-1103** (Jira) | o trabalho: status, subtarefas e horas | o Jira, no status |
+
+Estágios do `roadmap.json`: `fazendo`, `planejado`, `avaliacao`, `entregue`
+(com `entregue_em` e `pr` opcionais) e `fora` (com `motivo` opcional). **Item
+nunca é apagado do arquivo**: entregue vira `entregue`, descartado vira `fora`.
+
+```bash
+python3 -m sync_jira_odoo.roadmap_sync --dry   # mostra o que mudaria; não grava
+python3 -m sync_jira_odoo.roadmap_sync         # grava as diferenças
+```
+
+O que a sincronização faz, e só isso:
+
+- **app → Notion e Jira**: cria a linha e a História do item novo; leva título,
+  descrição, estágio e ordem; `fazendo` inicia a História, `entregue` conclui e
+  `fora` cancela (com o motivo);
+- **Notion → Jira**: a Onda e a Categoria da base viram os rótulos `onda-N` e
+  `cat-*` da História;
+- **Jira → Notion**: o status e o link da História vão para as colunas
+  "Status no Jira" e "Ticket Jira".
+
+Ela nunca apaga nada, nunca reabre História e nunca toca nas outras colunas da
+base. Linha ou História sem item no arquivo, estágio que não bate com o status
+e ids repetidos saem como **aviso/erro** no relatório. Um **freio** recusa a
+rodada inteira (nada é gravado) se ela fosse criar mais de 5 itens ou cancelar
+mais de 3 de uma vez — sinal de token ou base errados; `--permitir-massa`
+libera quando for isso mesmo.
+
+Credenciais (variáveis de ambiente ou `.env`): `NOTION_TOKEN` (integração
+interna do Notion com acesso à base), `JIRA_USER` e `JIRA_API_TOKEN`.
+`JIRA_URL` e `NOTION_ROADMAP_DB` são opcionais — o padrão vem do
+`roadmap.json`.
+
+O workflow `.github/workflows/roadmap-sync.yml` roda a mesma sincronização a
+cada push na `main` que mexe no roadmap, todo dia às 06:17 e sob demanda
+(*Run workflow*). Ele usa os secrets `NOTION_TOKEN`, `JIRA_USER` e
+`JIRA_API_TOKEN`; sem eles, só avisa. As rodadas automáticas só **gravam** com
+a variável do repositório `ROADMAP_SYNC_ESCREVER=1` — sem ela, mostram o plano.
+
 ## Testes
 
 ```bash
-python3 -m unittest discover -v
+python3 -m unittest discover -t . -s tests
 ```
 
 Os testes usam dublês em memória — não tocam Jira nem Odoo reais.

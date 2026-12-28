@@ -13,7 +13,10 @@ na ordem, sem exceção:
 
 1. **Jira — projeto JI ("IMI | Desenvolvimentos Claude")**: criar uma
    **Tarefa** sob o épico **JI-254** "[Sincronizador de Horas] Integração
-   Jira/Clockwork → Odoo". Convenções do projeto:
+   Jira/Clockwork → Odoo". **Exceção — item do roadmap**: quando a entrega
+   implementa um item `S###` do roadmap, o registro é uma **Subtarefa da
+   História do item** (épico JI-1103), não uma Tarefa no JI-254 — ver
+   "Roadmap" abaixo. Convenções do projeto:
    - Resumo com prefixo `[Sincronizador de Horas]` + emoji + título curto.
    - Descrição em Markdown com as seções *Objetivo*, *Entregas*,
      *Validação* (quantidade de testes) e *Referências* (link do PR e,
@@ -53,6 +56,55 @@ na ordem, sem exceção:
 
 Histórico: o desenvolvimento inicial (PRs #1–#8) foi apontado na TAD-965;
 a partir do PR #9 tudo é registrado no épico JI-254.
+
+## Roadmap (app ↔ Notion ↔ Jira) — manter sempre sincronizado
+
+O roadmap do Sincronizador segue o processo **TI-14-032** (página
+`444c69371e178143ba06c2a2a47b8741`), espelho do TI-14-024 do Dexterity Hub:
+
+- **App (mestre de id, título, descrição, estágio e ordem)**:
+  `sync_jira_odoo/roadmap.json`, mostrado na aba 🚀 Roadmap. Ids `S###`
+  (próximo livre: `roadmap.load().proximo_id()`); estágios `fazendo`,
+  `planejado`, `avaliacao`, `entregue`, `fora`. **Nunca apagar item**:
+  entregue → `entregue` (+ `entregue_em`, `pr`); descartado → `fora`
+  (+ `motivo`).
+- **Notion (mestre das dimensões de planejamento)**: base "🗂 Roadmap da
+  solução — Sincronizador de Horas"
+  (`collection://444c6937-1e17-81bd-86f3-000b364f038d`), uma linha por item.
+- **Jira (mestre do status e das horas)**: uma **História** `S### <título>`
+  por item sob o épico **JI-1103**, com os rótulos `sincronizador-horas`,
+  `roadmap-sincronizador`, `roadmap-S###`, `onda-N`, `cat-*` e
+  `em-avaliacao` (só enquanto em avaliação), componente "Sincronizador Horas
+  JIRA Odoo". **Nunca usar** os rótulos `roadmap`, `dexterity-hub` ou
+  `roadmap-R###`: são do Dexterity Hub, cuja sincronização automática roda
+  no mesmo projeto JI.
+
+**Regra: toda entrega termina com os três iguais.** Em cada entrega (e sempre
+que o Diego pedir um item novo, mudar a prioridade ou desistir de um item):
+
+1. Atualizar o `roadmap.json` no mesmo PR (item novo, estágio, texto).
+2. Refletir na hora, via MCP, o que a sincronização faria — sem esperar a CI:
+   linha da base do Notion (Nome, Descrição, Estágio, Ordem no app, Status no
+   Jira, Ticket Jira, Entrou em / Entregue em / PR / Saiu do app em, Última
+   sincronização) e História do Jira (resumo, descrição, rótulos, status:
+   `fazendo` → Em andamento, `entregue` → Concluído, `fora` → Cancelado com o
+   "Motivo do cancelamento").
+3. Item novo: preencher também as dimensões da linha no Notion (Onda,
+   Categoria, Área, Telas, Tamanho, Impacto, Valor para, Origem, Sugerido
+   por, Pré-requisitos) e criar a História com os rótulos acima.
+4. Entrega de item do roadmap: registrar o trabalho como **Subtarefa da
+   História** (resumo, descrição, labels e responsável como na Tarefa do
+   passo 1 do roteiro), apontar ali as horas que o Diego informar e concluir
+   a História. Entrega fora do roadmap: Tarefa no JI-254, como sempre.
+5. Conferir com `python3 -m sync_jira_odoo.roadmap_sync --dry` quando houver
+   credenciais (aqui a rede para o Jira/Notion é bloqueada; a CI
+   `.github/workflows/roadmap-sync.yml` roda a cada push na `main`, todo dia
+   e sob demanda). O relatório esperado depois de uma entrega é "nada a
+   fazer".
+
+Sugestões de melhoria que surgirem durante o trabalho entram como item
+`avaliacao` no `roadmap.json` (com linha e História), não ficam só na
+conversa.
 
 ## Fluxo de código
 
